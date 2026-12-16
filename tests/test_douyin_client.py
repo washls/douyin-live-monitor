@@ -854,6 +854,55 @@ def test_profile_challenge_does_not_refresh_or_request_diagnostic_sources(monkey
         client.close()
 
 
+def test_room_challenge_pauses_only_this_source_even_after_profile_success(monkeypatch):
+    first, second = DouyinClient(), DouyinClient()
+    second.access = first.access
+    now = 100
+    for client in (first, second):
+        monkeypatch.setattr(client, "_ensure_cookies", lambda: True)
+        client._monotonic = lambda: now
+        client._resolved_web_room = ("test", "101")
+        client.check_live_by_api = Mock(return_value=_offline("api"))
+        client.check_live_by_room_page = Mock(return_value={
+            "method": "room_page", "error": "challenge", "error_kind": "restricted",
+        })
+    try:
+        for now, worker in ((100, first), (110, second), (160, first), (279, second)):
+            result = worker.check_live(sec_uid="test")
+            assert result["determined"] and not result["is_live"]
+            if worker is second:
+                assert result["methods_tried"] == ["api"]
+                assert result["source_diagnostics"]["room_page"]["reason"] == "restricted"
+        assert first.check_live_by_room_page.call_count == 2
+        second.check_live_by_room_page.assert_not_called()
+        now = 280
+        second.check_live_by_room_page.return_value = _offline("room_page")
+        assert second.check_live(sec_uid="test")["method"] == "room_page"
+        now = 290
+        assert first.check_live(sec_uid="test")["method"] == "api"
+        now = 350
+        assert second.check_live(sec_uid="test")["method"] == "room_page"
+    finally:
+        first.close()
+        second.close()
+
+
+def test_blocked_profile_does_not_trigger_session_refresh_or_false_offline(monkeypatch):
+    client = DouyinClient()
+    client._monotonic = lambda: 100
+    client._ensure_cookies = Mock()
+    client.check_live_by_api = Mock(return_value={"error": "challenge", "error_kind": "restricted"})
+    try:
+        assert client.check_live(sec_uid="test")["indeterminate"]
+        result = client.check_live(sec_uid="test")
+        assert result["indeterminate"] and result["error_kind"] == "restricted"
+        assert result["methods_tried"] == []
+        client._ensure_cookies.assert_called_once()
+        client.check_live_by_api.assert_called_once()
+    finally:
+        client.close()
+
+
 def test_profile_rate_limit_skips_refresh_and_diagnostics(monkeypatch):
     client = DouyinClient()
     monkeypatch.setattr(client, "_ensure_cookies", lambda: True)

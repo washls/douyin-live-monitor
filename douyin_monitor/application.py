@@ -6,7 +6,7 @@ import logging
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 
-from .douyin_client import DouyinClient
+from .douyin_client import DouyinAccess, DouyinClient
 from .platform_clients import DouyinAdapter
 from .room_cache import RoomCache
 from .monitor_service import EventCallback, MonitorService
@@ -95,6 +95,7 @@ def create_monitor_service(
 ) -> MonitorService:
     """Assemble clients, notifiers, workers and the shared scheduler."""
     normalized = normalize_app_config(config)
+    access = DouyinAccess()
     room_cache = RoomCache(config_path.parent / ".douyin_room_cache.json" if config_path else None)
     dispatcher = PushDispatcher()
     service = None
@@ -115,6 +116,7 @@ def create_monitor_service(
         )
         if isinstance(worker.client, DouyinAdapter):
             worker.client.client.room_cache = room_cache
+            worker.client.client.access = access
         worker.notifier.cancelled = lambda: worker._stop_event.is_set() or (
             service is not None and service._stop_event.is_set()
         )

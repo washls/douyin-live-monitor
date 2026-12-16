@@ -73,6 +73,7 @@ def test_workers_share_room_cache_next_to_config(tmp_path):
         cache = first.client.client.room_cache
         cache.remember("one", "101")
         assert second.client.client.room_cache is cache
+        assert second.client.client.access is first.client.client.access
         assert (tmp_path / ".douyin_room_cache.json").exists()
         assert not (tmp_path / "custom.json").exists()
     finally:

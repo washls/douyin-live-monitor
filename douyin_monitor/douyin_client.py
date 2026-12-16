@@ -8,6 +8,7 @@ import re
 import socket
 import sys
 import time
+import threading
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
@@ -96,6 +97,30 @@ class DetectionEvidence:
     method: str
     result: Dict[str, Any]
     reason: str = ""
+
+
+class DouyinAccess:
+    """Back off a challenged endpoint across the workers sharing this service."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._until: dict[str, float] = {}
+        self._delays: dict[str, float] = {}
+
+    def paused(self, source: str, now: float) -> bool:
+        with self._lock:
+            return now < self._until.get(source, float("-inf"))
+
+    def observe(self, source: str, now: float, *, restricted: bool, verified: bool) -> None:
+        with self._lock:
+            if restricted:
+                delay = min(300, self._delays.get(source, 30) * 2)
+                self._delays[source] = delay
+                self._until[source] = now + delay
+                logger.warning("抖音 %s 访问受限，暂停该来源 %d 秒", source, delay)
+            elif verified:
+                self._delays.pop(source, None)
+                self._until.pop(source, None)
 
 
 @dataclass
@@ -325,6 +350,7 @@ class DouyinClient:
         self._profile_html_cache: Dict[str, str] = {}
         self._profile_final_url_cache: Dict[str, str] = {}
         self.room_cache = RoomCache()
+        self.access = DouyinAccess()
         self._review = _Review()
         self._last_http: tuple[Optional[int], Optional[int]] = (None, None)
         self._monotonic = time.monotonic
@@ -734,7 +760,14 @@ class DouyinClient:
         if parsed.hostname != "live.douyin.com" or not re.fullmatch(r'/\d+/?', parsed.path):
             raise ProfileLinkError("请填写完整的抖音直播间链接")
         expected_web_rid = parsed.path.strip("/")
-        html = self._get_live_room_page(url)
+        if self.access.paused("room_page", self._monotonic()):
+            raise ProfileAccessError("抖音直播间暂时限制匿名访问", "restricted")
+        try:
+            html = self._get_live_room_page(url)
+        except ProfileAccessError as exc:
+            if exc.error_kind == "restricted":
+                self.access.observe("room_page", self._monotonic(), restricted=True, verified=False)
+            raise
         matches = {}
         for room in self._room_infos_from_html(html):
             anchor = room.get("anchor")
@@ -747,6 +780,7 @@ class DouyinClient:
         if len(matches) != 1:
             raise ProfileAccessError("抖音直播间暂未提供唯一主播身份")
         sec_uid, nickname = next(iter(matches.items()))
+        self.access.observe("room_page", self._monotonic(), restricted=False, verified=True)
         self._resolved_web_room = (sec_uid, expected_web_rid)
         self.room_cache.remember(sec_uid, expected_web_rid)
         return {"sec_uid": sec_uid, "nickname": nickname, "web_rid": expected_web_rid,
@@ -1330,9 +1364,21 @@ class DouyinClient:
         review = self._review
         reliable = []
 
+        def primary(name, strategy, *args, **kwargs):
+            if self.access.paused(name, self._monotonic()):
+                skip(name, "restricted")
+                return self._evidence({"method": name, "error": "restricted", "error_kind": "restricted"})
+            if name == "api":
+                self._ensure_cookies()
+            item = run(name, strategy, *args, **kwargs)
+            self.access.observe(name, self._monotonic(),
+                                restricted=item.result.get("error_kind") == "restricted",
+                                verified=item.decision is not LiveDecision.UNKNOWN)
+            return item
+
         def read_room():
-            room = run("room_page", self.check_live_by_room_page, web_rid,
-                       expected_sec_uid=sec_uid)
+            room = primary("room_page", self.check_live_by_room_page, web_rid,
+                           expected_sec_uid=sec_uid)
             if room.reason == "room_identity_mismatch":
                 self._resolved_web_room = ("", "")
                 self.room_cache.forget(sec_uid)
@@ -1349,8 +1395,7 @@ class DouyinClient:
         elif room and not diagnose and not review.due(room.decision, now):
             skip("api", "room_live" if room.decision is LiveDecision.LIVE else "stable_offline")
         else:
-            self._ensure_cookies()
-            profile = run("api", self.check_live_by_api, sec_uid)
+            profile = primary("api", self.check_live_by_api, sec_uid)
             reliable.append(profile)
             candidate = _room_number(profile.result.get("web_rid"))
             if candidate and candidate != web_rid:
