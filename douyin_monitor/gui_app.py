@@ -82,6 +82,7 @@ STATUS_TEXT = {
     "starting": "启动中",
     "live": "直播中",
     "offline": "未开播",
+    "confirming": "下播待确认",
     "error": "异常",
     "restricted": "访问受限",
     "suspended": "已暂停",

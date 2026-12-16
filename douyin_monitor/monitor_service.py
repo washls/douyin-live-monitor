@@ -816,6 +816,18 @@ class MonitorService:
             self._check_daily_intimacy_reminder()
 
     def _record_success(self, streamer_id: str, result: Mapping[str, Any]) -> Optional[float]:
+        if result.get("pending_offline"):
+            # Keep the last committed session intact until a second clear result.
+            with self._lock:
+                runtime = self._runtime[streamer_id]
+                if runtime["stopped_by_user"] or self._stop_event.is_set():
+                    return
+                self._apply_platform_cooldown(streamer_id, result)
+                runtime.update(status="confirming", method="下一轮复核", last_check=datetime.now().strftime("%m-%d %H:%M"),
+                               next_retry="", last_error="", error_kind="", consecutive_unknowns=0)
+                runtime["check_count"] += 1
+            self._emit("status", streamer_id, result=dict(result))
+            return self._check_delay(streamer_id)
         if result.get("indeterminate") or result.get("is_live") is None:
             exc = LiveStatusUnknownError(str(result.get("error") or "直播状态暂时无法确认"))
             exc.error_kind = str(result.get("error_kind") or "unknown")

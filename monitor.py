@@ -58,7 +58,7 @@ def _get_runtime_dir() -> Path:
 
 
 # ===== Constants =====
-APP_VERSION = "1.9.1"
+APP_VERSION = "1.9.2"
 BASE_DIR = _get_runtime_dir()
 DEFAULT_CONFIG = BASE_DIR / "config.json"
 LOG_FILE = BASE_DIR / "monitor.log"
@@ -599,6 +599,7 @@ class DouyinLiveMonitor:
         self.notifier = notifier or _create_notifier(config)
 
         self.state = MonitorState(clock=clock)
+        self._pending_offline = False
         self.state.repeat_notify_interval = config.get(
             "repeat_notify_interval", 600
         )
@@ -617,12 +618,12 @@ class DouyinLiveMonitor:
     def _resolve_sec_uid(self) -> Optional[str]:
         """Resolve the target user's sec_uid."""
         try:
-            logger.info(f"正在解析目标用户: {self.target_url}")
+            logger.info("正在解析目标用户")
             final_url = self.client.resolve_short_link(self.target_url)
             sec_uid = self.client.extract_sec_uid(final_url)
 
             if sec_uid:
-                logger.info(f"用户 ID: {sec_uid}")
+                logger.debug("已确认主播标识")
                 # Get additional user info
                 user_info = self.client.get_user_info(sec_uid)
                 if user_info.get("nickname"):
@@ -817,6 +818,9 @@ class DouyinLiveMonitor:
     def _check_once_locked(self) -> Dict[str, Any]:
         """Run one check inside the per-worker lifecycle boundary."""
         self._raise_if_stopped()
+        # Reset before I/O: exceptions and unknowns break consecutive confirmations.
+        was_pending = getattr(self, "_pending_offline", False)
+        self._pending_offline = False
         if getattr(self, "_uses_platform_adapter", False):
             result = self.client.check(self.target_url)
         else:
@@ -831,6 +835,11 @@ class DouyinLiveMonitor:
 
         # Update state
         is_live = result.get("is_live", False)
+        if (not is_live and self.state.status == MonitorState.LIVE
+                and getattr(self, "platform", "douyin") == "douyin" and not was_pending):
+            self._pending_offline = True
+            logger.info("检测到疑似下播，下一轮复核")
+            return {**result, "pending_offline": True, "status": "confirming", "is_live": None}
         transition = self.state.transition(is_live, result)
         self._raise_if_stopped()
 
@@ -1020,6 +1029,22 @@ def _print_once_results(
         _safe_print("=" * 48)
 
 
+def _diagnose_douyin(url: str) -> None:
+    """One read-only sample. Never load the monitoring config, state or notifier."""
+    adapter = create_platform_client("douyin", debug=False)
+    try:
+        target = adapter.resolve(url)
+        result = adapter.client.check_live(sec_uid=target["target_id"], diagnose=True)
+        status = ("unknown" if result.get("indeterminate") or result.get("error")
+                  else "live" if result["is_live"] else "offline")
+        _safe_print(json.dumps({"status": status, "sources": result["source_diagnostics"]}))
+    except Exception as exc:
+        _safe_print(json.dumps({"status": "unknown", "error": type(exc).__name__}))
+        raise SystemExit(2) from None
+    finally:
+        adapter.close()
+
+
 def main():
     setup_logging()
     from douyin_monitor.application import (
@@ -1066,6 +1091,7 @@ def main():
         action="store_true",
         help="测试当前推送范围后退出",
     )
+    operation.add_argument("--diagnose-douyin", metavar="URL", help="只读诊断抖音七路状态，不加载配置或推送")
     operation.add_argument("--test-channel", metavar="ID", help="测试指定推送渠道后退出")
     operation.add_argument("--list-channels", action="store_true", help="列出推送渠道和选用状态后退出")
     operation.add_argument(
@@ -1123,6 +1149,9 @@ def main():
         parser.error("--label 只能与 --add-streamer 一起使用")
     if args.yes and not args.remove_streamer:
         parser.error("--yes 只能与 --remove-streamer 一起使用")
+
+    if args.diagnose_douyin is not None:
+        return _diagnose_douyin(args.diagnose_douyin)
 
     # Reconfigure console level for --verbose / --quiet
     if args.verbose:

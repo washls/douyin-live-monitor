@@ -213,7 +213,7 @@ class DouyinAdapter:
         room_id = str(raw.get("room_id") or "")
         sec_uid = self._profile_sec_uid(target_url)
         web_rid = _numeric_id(raw.get("web_rid")) if sec_uid else ""
-        if not web_rid and sec_uid == self._web_room[0]:
+        if not web_rid and not raw.get("discard_web_rid") and sec_uid == self._web_room[0]:
             web_rid = self._web_room[1]
         self._web_room = (sec_uid, web_rid)
         profile_url = f"https://www.douyin.com/user/{sec_uid}" if sec_uid else ""

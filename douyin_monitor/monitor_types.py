@@ -14,6 +14,7 @@ class StreamerStatus(str, Enum):
     UNKNOWN = "unknown"
     LIVE = "live"
     OFFLINE = "offline"
+    CONFIRMING = "confirming"
     ERROR = "error"
     STOPPED = "stopped"
 

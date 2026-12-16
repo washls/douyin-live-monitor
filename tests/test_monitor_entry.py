@@ -55,6 +55,29 @@ def test_monitoring_rejects_a_second_monitor_instance(monkeypatch, arguments):
     load_config.assert_not_called()
 
 
+def test_douyin_diagnostics_do_not_load_settings_send_or_expose_targets(monkeypatch, capsys):
+    prepare_cli(monkeypatch, ["--diagnose-douyin", "https://www.douyin.com/user/example", "--debug"])
+    forbidden = Mock(side_effect=AssertionError("diagnostics must not run the monitor"))
+    monkeypatch.setattr(monitor, "load_config", forbidden)
+    monkeypatch.setattr(application, "create_notifier", forbidden)
+    monkeypatch.setattr(windows_integration.WindowsInstanceGuard, "acquire_monitor", forbidden)
+    adapter = Mock()
+    adapter.resolve.return_value = {"target_id": "private_target"}
+    adapter.client.check_live.return_value = {
+        "is_live": False, "indeterminate": True, "nickname": "private_name",
+        "source_diagnostics": {"api": {"decision": "unknown"}},
+    }
+    factory = Mock(return_value=adapter)
+    monkeypatch.setattr(monitor, "create_platform_client", factory)
+    monitor.main()
+    factory.assert_called_once_with("douyin", debug=False)
+    adapter.client.check_live.assert_called_once_with(sec_uid="private_target", diagnose=True)
+    adapter.close.assert_called_once()
+    forbidden.assert_not_called()
+    output = capsys.readouterr().out
+    assert "unknown" in output and "api" in output and "private_" not in output
+
+
 def test_once_releases_the_monitor_lock(monkeypatch):
     prepare_cli(monkeypatch, ["--once"])
     guard = Mock()

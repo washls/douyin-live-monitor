@@ -65,6 +65,67 @@ def flush_alerts(service):
     service._notification_executor = None
 
 
+def test_douyin_offline_confirmation_across_unknowns_and_room_changes():
+    client, notifier = Mock(), Mock(delivery_unknown=False)
+    live = {"is_live": True, "room_id": "101", "session_id": "101", "nickname": "示例"}
+    offline = {"is_live": False, "method": "api", "determined": True}
+    unknown = {"is_live": False, "indeterminate": True}
+    client.check_live.side_effect = [
+        live, offline, live, offline, unknown, offline, requests.Timeout(),
+        offline, offline, offline, live, offline, {**live, "room_id": "102", "session_id": "102"},
+    ]
+    worker = monitor.DouyinLiveMonitor(
+        {"enable_daily_intimacy_reminder": False}, target_url="https://www.douyin.com/user/test",
+        client=client, notifier=notifier,
+    )
+    service = MonitorService([streamer("one")], worker_factory=FakeWorker, check_interval=10)
+    service.prepare_all()
+    try:
+        service._record_success("one", worker.check_once())
+        notifier.send_live_notification.assert_called_once()
+        pending = worker.check_once()
+        assert pending["pending_offline"] and worker.state.status == "live"
+        assert service._record_success("one", pending) == 10
+        runtime = service.snapshot()[0]
+        assert runtime["status"] == "confirming" and runtime["room_id"] == "101"
+        assert runtime["consecutive_unknowns"] == 0 and not service._faults
+        assert worker.check_once()["is_live"]
+        notifier.send_live_notification.assert_called_once()
+        for exc in (LiveStatusUnknownError, requests.Timeout):
+            assert worker.check_once()["pending_offline"]
+            with pytest.raises(exc):
+                worker.check_once()
+        assert worker.check_once()["pending_offline"]
+        notifier.send_stream_end_notification.assert_not_called()
+        assert not worker.check_once()["is_live"]
+        assert worker.state.status == "offline"
+        worker.check_once()
+        notifier.send_stream_end_notification.assert_called_once()
+        assert worker.check_once()["is_live"]
+        assert worker.check_once()["pending_offline"]
+        assert worker.check_once()["is_live"]
+        assert notifier.send_live_notification.call_count == 3
+        notifier.send_stream_end_notification.assert_called_once()
+    finally:
+        worker.close()
+        service.close()
+
+
+def test_other_platforms_do_not_inherit_douyin_confirmation():
+    client, notifier = Mock(), Mock(delivery_unknown=False)
+    client.check_live.side_effect = [{"is_live": True}, {"is_live": False}]
+    worker = monitor.DouyinLiveMonitor(
+        {"enable_daily_intimacy_reminder": False}, target_url="https://live.bilibili.com/123",
+        client=client, notifier=notifier,
+    )
+    try:
+        worker.check_once()
+        assert not worker.check_once()["is_live"]
+        notifier.send_stream_end_notification.assert_called_once()
+    finally:
+        worker.close()
+
+
 def test_dns_failure_retains_retryable_type_and_safe_reason(monkeypatch):
     def fail(*args, **kwargs):
         raise socket.gaierror(11001, "getaddrinfo failed")
