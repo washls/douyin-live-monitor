@@ -98,16 +98,16 @@ class NotifierTests(unittest.TestCase):
 
     def test_successful_send_posts_once(self):
         notifier = ServerChanNotifier(sendkey="key", uid="uid")
-        response = Mock(text='{"code": 0, "message": "ok"}')
+        response = Mock(status_code=200, text='{"code": 0, "message": "ok"}')
         response.json.return_value = {"code": 0, "message": "ok"}
-        with patch("douyin_monitor.notifier.requests.post", return_value=response) as post:
+        with patch("requests.post", return_value=response) as post:
             self.assertTrue(notifier.send("same notification"))
         self.assertEqual(post.call_count, 1)
 
     def test_timeout_is_not_retried(self):
         notifier = ServerChanNotifier(sendkey="key", uid="uid")
         with patch(
-            "douyin_monitor.notifier.requests.post", side_effect=requests.Timeout()
+            "requests.post", side_effect=requests.Timeout()
         ) as post:
             self.assertFalse(notifier.send("same notification"))
         self.assertTrue(notifier.delivery_unknown)
@@ -119,14 +119,14 @@ class NotifierTests(unittest.TestCase):
         notifier.api_url = f"https://1.push.ft07.com/send/{secret}.send"
         error = requests.Timeout(notifier.api_url)
         with self.assertLogs("douyin_monitor.notifier", level="WARNING") as captured:
-            with patch("douyin_monitor.notifier.requests.post", side_effect=error):
+            with patch("requests.post", side_effect=error):
                 self.assertFalse(notifier.send("title"))
         self.assertNotIn(secret, "\n".join(captured.output))
 
     def test_unexpected_send_error_is_not_retried(self):
         notifier = ServerChanNotifier(sendkey="key", uid="uid")
         with patch(
-            "douyin_monitor.notifier.requests.post",
+            "requests.post",
             side_effect=RuntimeError("network failure"),
         ) as post:
             self.assertFalse(notifier.send("same notification"))

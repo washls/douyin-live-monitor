@@ -235,7 +235,7 @@ def test_legacy_clone_custom_url_and_single_attempt_are_preserved(monkeypatch):
     old.set_api_url("https://example.invalid/custom")
     cloned = old.clone()
     post = Mock(side_effect=requests.Timeout())
-    monkeypatch.setattr("douyin_monitor.notifier.requests.post", post)
+    monkeypatch.setattr("requests.post", post)
     assert cloned.api_url == old.api_url
     assert cloned.retry_times == 9
     assert not cloned.send("test")
@@ -323,14 +323,14 @@ def test_legacy_response_is_closed_even_on_json_error(monkeypatch):
     reply = response()
     reply._content = b"invalid json"
     reply.close = Mock()
-    monkeypatch.setattr("douyin_monitor.notifier.requests.post", Mock(return_value=reply))
+    monkeypatch.setattr("requests.post", Mock(return_value=reply))
     assert not ServerChanNotifier("example", "example").send("test")
     reply.close.assert_called_once()
 
 
 def test_legacy_custom_url_and_response_body_stay_out_of_logs(monkeypatch, caplog):
     reply = response(body={"code": 400, "message": "PRIVATE_RESPONSE"})
-    monkeypatch.setattr("douyin_monitor.notifier.requests.post", Mock(return_value=reply))
+    monkeypatch.setattr("requests.post", Mock(return_value=reply))
     notifier = ServerChanNotifier("example", "example")
     with caplog.at_level("INFO"):
         notifier.set_api_url("https://example.invalid/send?token=PRIVATE_TOKEN")

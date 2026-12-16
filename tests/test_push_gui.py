@@ -280,6 +280,67 @@ def descendants(widget):
     return [child for item in widget.winfo_children() for child in [item, *descendants(item)]]
 
 
+def test_serverchan_replaces_legacy_url_without_losing_selection(app, monkeypatch):
+    app._upsert_push_channel({
+        "id": "a", "type": "serverchan", "name": "测试手机",
+        "config": {"push_url": "https://example.push.ft07.com/send/example-key.send"},
+    })
+    before = app.config_path.read_bytes()
+    app._open_channel_editor(app.push_channels[0])
+    window = app.channel_editor
+    credential, = [widget for widget in descendants(window)
+                   if isinstance(widget, gui_app.ttk.Entry) and widget.cget("show") == "●"]
+    assert credential.get() == app.push_channels[0]["config"]["push_url"]
+    buttons = {widget.cget("text"): widget for widget in descendants(window)
+               if isinstance(widget, gui_app.ttk.Button)}
+    opened = Mock(return_value=True)
+    monkeypatch.setattr(gui_app.webbrowser, "open_new_tab", opened)
+    buttons["打开官方迁移页面"].invoke()
+    opened.assert_called_once_with("https://max.ft07.com/mo3")
+    credential.delete(0, tk.END)
+    credential.insert(0, "scx-123-bad")
+    buttons["确定"].invoke()
+    assert app.channel_editor is window and app.config_path.read_bytes() == before
+    assert "scx-123-bad" not in gui_app.messagebox.showerror.call_args.args[1]
+    key = "scx-123-" + "aB0" * 8
+    credential.delete(0, tk.END)
+    credential.insert(0, key)
+    buttons["确定"].invoke()
+    assert app.channel_editor is None
+    assert app.push_channels[0] == {
+        "id": "a", "type": "serverchan", "name": "测试手机",
+        "config": {"sendkey": key, "push_url": "", "uid": ""},
+    }
+    assert app.push_selected_ids == ["a"]
+    assert app.config_path.read_bytes() == before
+
+
+def test_serverchan_only_opaque_legacy_keys_need_uid(app):
+    app._open_channel_editor()
+    window = app.channel_editor
+
+    def entries():
+        return [item for item in descendants(window) if item.winfo_class() == "TEntry"]
+
+    _, credential = entries()
+    credential.insert(0, "example-key")
+    _, _, uid = entries()
+    uid.insert(0, "example")
+    save = next(widget for widget in descendants(window)
+                if isinstance(widget, gui_app.ttk.Button) and widget.cget("text") == "确定")
+    save.invoke()
+    assert app.push_channels[-1]["config"] == {"push_url": "", "sendkey": "example-key", "uid": "example"}
+    app._open_channel_editor(app.push_channels[-1])
+    window = app.channel_editor
+    _, credential, uid = entries()
+    assert uid.get() == "example"
+    credential.delete(0, tk.END)
+    credential.insert(0, "sctp123texample")
+    assert len(entries()) == 2
+    next(widget for widget in descendants(window)
+         if isinstance(widget, gui_app.ttk.Button) and widget.cget("text") == "取消").invoke()
+
+
 def test_channel_editor_masks_credentials_and_changes_fields(app):
     app._open_channel_editor(app.push_channels[0])
     dialog = app.channel_editor

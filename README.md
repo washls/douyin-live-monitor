@@ -6,12 +6,12 @@
   <h1>多平台直播监控与开播提醒工具</h1>
 
 <p>
-  <strong>直播监听器</strong> · Python 3.9+ · Windows / Linux / macOS · v1.9.0 · PolyForm NC 1.0.0
+  <strong>直播监听器</strong> · Python 3.9+ · Windows / Linux / macOS · v1.9.1 · PolyForm NC 1.0.0
 </p>
 
 <p>
   在一个程序中监控抖音、哔哩哔哩、虎牙和斗鱼的公开主播，实验支持快手。无需登录直播平台，添加主播链接即可查看开播状态。<br>
-  通过 Server 酱³、PushPlus、Bark、飞书、钉钉、ntfy 或 Webhook 接收开播、持续直播、下播和故障恢复提醒，通知附带对应平台的观看链接。<br>
+  通过 Server酱 Max（兼容旧版）、PushPlus、Bark、飞书、钉钉、ntfy 或 Webhook 接收开播、持续直播、下播和故障恢复提醒，通知附带对应平台的观看链接。<br>
   支持 Windows 免安装图形界面、托盘驻留、开机自启和命令行模式，适合多主播常驻监控。
 </p>
 
@@ -27,7 +27,7 @@
 
 ## 下载与快速开始
 
-Windows 用户可以直接从 [最新版下载页](https://github.com/washls/douyin-live-monitor/releases/latest) 下载 `douyin-monitor-v1.9.0.exe`，不需要安装 Python。
+Windows 用户可以直接从 [最新版下载页](https://github.com/washls/douyin-live-monitor/releases/latest) 下载 `douyin-monitor-v1.9.1.exe`，不需要安装 Python。
 
 1. 双击 EXE 打开图形界面。任务栏只保留图形界面，不会创建终端窗口。
 2. 打开“推送设置”，添加接收渠道，选择“全部推送”或“指定渠道”并保存。
@@ -43,9 +43,20 @@ Windows 界面优先使用微软雅黑 UI，正文与列表采用一致的 10pt 
 
 Windows 从任务栏或托盘恢复窗口时，界面完成绘制后一次显示，恢复后保留当前页面和滚动位置；最小化时继续提供窗口缩略图预览。
 
-## v1.9.0 多渠道推送
+## v1.9.1 Server酱 Max 推送
 
-新增独立“推送设置”选项卡，支持 Server 酱³、PushPlus、Bark、飞书、钉钉、ntfy 和通用 Webhook。同类型可添加多个接收目标。选择“全部推送”时，每条通知发往全部已配置目标；选择“指定渠道”时，只发往勾选目标。切换模式会保留自选名单，指定模式中新添加的目标默认未选。零选择时继续检测并明确显示“不发送推送”。
+[官方公告](https://doc.max.ft07.com/announcements/sc3-sunset/)说明，Server酱³（SC3）将于 2027 年第一季度停服。已有渠道可以直接编辑，无需重复添加。
+
+1. 在手机上安装并登录 Server酱 Max，打开监听器的“推送设置”，新增或编辑“Server酱 Max（兼容旧版）”渠道。
+2. **使用 Max 新密钥**时，从 [Max 控制台](https://max.ft07.com) 的“Key 管理”复制以 `scx-` 开头的 SendKey，粘贴到“SendKey 或链接”。程序自动识别 UID，也支持包含密钥的 Max 兼容推送链接。仅粘贴专属域名或 `/v1/send` 地址无法鉴权。
+3. **继续使用旧密钥**时，先用 SC3 主 SendKey 完成[官方接管](https://max.ft07.com/mo3)。接管后可保留原推送链接、主密钥或子密钥。旧密钥无法自动识别 UID 时，按提示补填。兼容期限以 Max“旧 Key 接管”页面为准。
+4. 点击“确定”，选中渠道并点击“测试所选渠道”。确认手机收到消息后保存推送设置。若同一台手机同时选用新旧两个渠道，可能收到两份提醒。
+
+命令行使用原有 `serverchan` 渠道。使用 Max 时，在该渠道的 `config.sendkey` 中填写新密钥，将 `push_url` 和 `uid` 留空。密钥和含密钥的链接请仅保存在本地，不要贴到公开反馈中。
+
+## 多渠道推送
+
+在“推送设置”中，同类型可添加多个接收目标。选择“全部推送”时，每条通知发往全部已配置目标。选择“指定渠道”时，只发往勾选目标。切换模式会保留自选名单，指定模式中新添加的目标默认未选。零选择时继续检测并明确显示“不发送推送”。
 
 各目标独立提交一次请求，界面分别显示服务已受理、失败、结果未知或取消。某个目标失败不会阻止其他目标发送，同一事件不会在下一轮自动补发。服务已受理表示接口接受请求，实际送达还受接收服务和客户端状态影响。
 
@@ -57,7 +68,7 @@ Windows 从任务栏或托盘恢复窗口时，界面完成绘制后一次显示
 
 | 渠道 | 必填内容 | 可选内容 |
 |------|----------|----------|
-| [Server 酱³](https://sc3.ft07.com) | 完整推送 URL | 兼容旧 SendKey、UID |
+| [Server酱 Max（兼容旧版）](https://max.ft07.com) | SendKey 或含密钥的完整推送链接 | 无法识别旧版密钥时补填 UID |
 | [PushPlus](https://www.pushplus.plus/doc/guide/api.html) | Token | 群组编码 |
 | [Bark](https://bark.day.app) | Device Key | 服务地址、分组；支持自建服务 |
 | [飞书](https://open.feishu.cn/document/client-docs/bot-v3/add-custom-bot?lang=zh-CN) | 群机器人 Webhook | 签名密钥、机器人要求的关键词 |
@@ -266,8 +277,8 @@ python monitor.py --version
 给 EXE 传入上述命令行参数时会进入命令行模式。例如：
 
 ```powershell
-Start-Process -FilePath .\douyin-monitor-v1.9.0.exe -ArgumentList '--once' -NoNewWindow -Wait
-Start-Process -FilePath .\douyin-monitor-v1.9.0.exe -ArgumentList '--list-streamers' -NoNewWindow -Wait
+Start-Process -FilePath .\douyin-monitor-v1.9.1.exe -ArgumentList '--once' -NoNewWindow -Wait
+Start-Process -FilePath .\douyin-monitor-v1.9.1.exe -ArgumentList '--list-streamers' -NoNewWindow -Wait
 ```
 
 正式 EXE 使用 Windows GUI 子系统，PowerShell 直接执行时不会自动等待。使用上面的 `Start-Process` 写法可以让命令行输出留在当前终端，并等待任务结束后再返回提示符。
@@ -297,7 +308,7 @@ Start-Process -FilePath .\douyin-monitor-v1.9.0.exe -ArgumentList '--list-stream
 
 #### 推送测试失败
 
-在“推送设置”中高亮对应渠道，点击“测试所选渠道”，按逐渠道结果检查地址、凭据和网络。飞书、钉钉采用关键词或签名安全模式时，还需填写相应关键词或密钥；自建服务需确认接收地址和认证头。Server 酱³请从 [服务页面](https://sc3.ft07.com) 复制完整推送 URL，格式类似 `https://用户标识.push.ft07.com/send/发送密钥.send`。
+在“推送设置”中高亮对应渠道，点击“测试所选渠道”，按逐渠道结果检查地址、凭据和网络。飞书、钉钉采用关键词或签名安全模式时，还需填写相应关键词或密钥。自建服务需确认接收地址和认证头。Server酱用户请检查密钥是否启用、手机是否登录 Max，旧版用户还需确认[接管状态](https://doc.max.ft07.com/quickstart/sc3/)。
 
 “结果未知”表示接口是否受理尚无法确认，程序不会自动补投同一事件。“服务已受理”表示接口接受了请求，客户端实际收到消息仍需在对应服务或设备中检查。
 
@@ -307,7 +318,7 @@ Start-Process -FilePath .\douyin-monitor-v1.9.0.exe -ArgumentList '--list-stream
 
 #### 如何回退版本
 
-旧版 EXE 会继续保留在 [Releases](https://github.com/washls/douyin-live-monitor/releases)。回退前请关闭正在运行的程序。v1.8.0 新增平台配置需恢复升级前的本地备份，随后启动旧版。
+旧版 EXE 会继续保留在 [Releases](https://github.com/washls/douyin-live-monitor/releases)。更换密钥前请保留原配置副本。回退到 [v1.9.0](https://github.com/washls/douyin-live-monitor/releases/tag/v1.9.0) 前请退出新版，恢复使用 SC3 旧凭据的配置，或移除 Max 渠道。v1.9.0 不支持 Max 新密钥。更换 EXE 后如需登录自启，请重新保存自启设置。
 
 ## 数据与隐私
 
@@ -364,7 +375,7 @@ B站、虎牙和斗鱼读取明确直播状态，并将轮播识别为未开播�
 | [PyInstaller](https://github.com/pyinstaller/pyinstaller) | Windows 可执行文件构建 |
 | [pystray](https://github.com/moses-palmer/pystray) | Windows 任务栏托盘 |
 | [Pillow](https://github.com/python-pillow/Pillow) | 托盘图标绘制 |
-| [Server 酱³](https://sc3.ft07.com) | 手机消息推送服务 |
+| [Server酱 Max](https://max.ft07.com) | 手机消息推送服务，兼容 Server酱³ |
 
 第三方依赖的许可证说明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 

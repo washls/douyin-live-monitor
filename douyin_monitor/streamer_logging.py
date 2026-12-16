@@ -20,6 +20,7 @@ CURRENT_STREAMER_ID: ContextVar[str] = ContextVar(
 _SERVERCHAN_SECRET_RE = re.compile(
     r"(?i)(/send/)[^/?#\s]+(?=\.send(?:[/?#\s]|$))"
 )
+_SERVERCHAN_KEY_RE = re.compile(r"(?i)(?:scx-[\w-]+|sctp[0-9]+t[\w-]+)")
 _QUERY_SECRET_RE = re.compile(
     r"(?i)([?&](?:a_bogus|msToken|access_token|authorization)=)[^&#\s]+"
 )
@@ -32,6 +33,7 @@ def redact_log_secrets(value: Any) -> str:
     """Redact credentials and anti-bot tokens from a log message."""
     text = str(value or "")
     text = _SERVERCHAN_SECRET_RE.sub(r"\1<redacted>", text)
+    text = _SERVERCHAN_KEY_RE.sub("<redacted>", text)
     text = _QUERY_SECRET_RE.sub(r"\1<redacted>", text)
     return _HEADER_SECRET_RE.sub(r"\1: <redacted>", text)
 

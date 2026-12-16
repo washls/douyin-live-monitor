@@ -20,6 +20,8 @@ from uuid import uuid4
 
 import requests
 
+from .serverchan import parse_target
+
 logger = logging.getLogger(__name__)
 
 
@@ -157,6 +159,8 @@ class DeliveryReport:
 class PushChannel:
     """A stateless transport: one invocation submits at most one POST."""
 
+    required_status: int | None = None
+
     def __init__(self, channel: Mapping[str, Any]):
         self.channel_id = str(channel["id"])
         self.name = str(channel["name"])
@@ -190,7 +194,9 @@ class PushChannel:
             )
             http_status = response.status_code
             if 200 <= http_status < 300:
-                if self.type == "webhook":
+                if self.required_status is not None and http_status != self.required_status:
+                    status, error_code = "unknown", "invalid_response"
+                elif self.type == "webhook":
                     status, error_code = "accepted", ""
                 else:
                     try:
@@ -236,19 +242,35 @@ def _code_ack(body: Mapping[str, Any], key: str, accepted: int) -> tuple[str, st
 
 
 class ServerChanChannel(PushChannel):
+    def __init__(self, channel: Mapping[str, Any]):
+        super().__init__(channel)
+        self.target = parse_target(**self.config)
+        self.api_url = ""
+        if self.target.is_max:
+            self.required_status = 200
+
     def prepare(self, message: PushMessage):
-        config = self.config
-        url = config.get("push_url") or (
-            f"https://{config.get('uid', '')}.push.ft07.com/send/{config.get('sendkey', '')}.send"
-        )
+        url = self.api_url or self.target.url
+        headers = {}
+        if self.target.is_max:
+            # The legacy notifier allows custom URLs. Never forward a Max token to one.
+            if url != self.target.url:
+                raise ValueError("Max 推送地址必须与 SendKey 匹配")
+            headers["Authorization"] = f"Bearer {self.target.sendkey}"
         body = {"title": message.title}
         for key, value in (("desp", message.markdown), ("tags", message.tags), ("short", message.short)):
             if value:
                 body[key] = value
-        return url, body, {}
+        return url, body, headers
 
     def acknowledgement(self, body):
-        return _code_ack(body, "code", 0)
+        if not self.target.is_max:
+            return _code_ack(body, "code", 0)
+        for key in ("message_id", "pushid"):
+            value = body.get(key)
+            if isinstance(value, str) and value.isascii() and value.isdigit():
+                return "accepted", ""
+        return "unknown", "invalid_response"
 
 
 class PushPlusChannel(PushChannel):

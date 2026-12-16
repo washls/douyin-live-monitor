@@ -29,6 +29,7 @@ from .monitor_service import MonitorService
 from .notifier import ServerChanNotifier
 from .platform_clients import infer_platform, platform_name, validate_platform_url
 from .project_info import PROJECT_REPOSITORY_URL, PROJECT_SOURCE_NOTICE
+from .serverchan import MIGRATION_URL, input_config, needs_legacy_uid
 from .push_config import (
     CHANNEL_FIELDS,
     CHANNEL_TYPES,
@@ -1316,7 +1317,7 @@ class MonitorGui:
         )
         for column, label, width in (
             ("#0", "发送", 54), ("name", "渠道名称", 155),
-            ("type", "渠道类型", 110), ("result", "最近结果", 180),
+            ("type", "渠道类型", 185), ("result", "最近结果", 180),
         ):
             self.push_tree.heading(column, text=label, anchor=tk.CENTER)
             self.push_tree.column(
@@ -1487,6 +1488,7 @@ class MonitorGui:
         reveal_var = tk.BooleanVar(master=self.root, value=False)
 
         def close() -> None:
+            variables.clear()
             self.channel_editor = None
             window.destroy()
 
@@ -1509,18 +1511,62 @@ class MonitorGui:
                 entries.clear()
                 provider = next(key for key, label in CHANNEL_TYPES.items() if label == type_var.get())
                 config = channel["config"] if channel and channel["type"] == provider else {}
-                for row, field in enumerate(CHANNEL_FIELDS[provider]):
+
+                def add_field(row, field, value):
                     key = field["key"]
-                    value = config.get(key, field["default"])
                     if field.get("kind") == "json":
                         value = json.dumps(value, ensure_ascii=False)
                     variable = tk.StringVar(master=self.root, value=str(value))
                     variables[key] = variable
                     fields[key] = field
-                    ttk.Label(dynamic, text=field["label"]).grid(row=row, column=0, sticky="w", pady=self._px(7))
+                    label = ttk.Label(dynamic, text=field["label"])
+                    label.grid(row=row, column=0, sticky="w", pady=self._px(7))
                     entry = ttk.Entry(dynamic, textvariable=variable, show="●" if field["secret"] and not reveal_var.get() else "")
                     entry.grid(row=row, column=1, sticky="ew", padx=self._px(10), pady=self._px(7))
                     entries[key] = entry
+                    return label
+
+                if provider != "serverchan":
+                    for row, field in enumerate(CHANNEL_FIELDS[provider]):
+                        add_field(row, field, config.get(field["key"], field["default"]))
+                    return
+
+                _, key_field, uid_field = CHANNEL_FIELDS[provider]
+                initial = config.get("push_url") or config.get("sendkey", "")
+                add_field(0, {**key_field, "label": "SendKey 或链接"}, initial)
+                uid_label = None
+
+                def update_uid(*_args):
+                    nonlocal uid_label
+                    value = variables["sendkey"].get()
+                    if needs_legacy_uid(value):
+                        if uid_label is None:
+                            uid_label = add_field(1, uid_field, config.get("uid", "") if value == initial else "")
+                    elif uid_label is not None:
+                        uid_label.destroy()
+                        uid_label = None
+                        entries.pop("uid").destroy()
+                        variables.pop("uid")
+                        fields.pop("uid")
+
+                variables["sendkey"].trace_add("write", update_uid)
+                update_uid()
+                ttk.Label(
+                    dynamic, style="Muted.TLabel", wraplength=self._px(475), justify=tk.LEFT,
+                    text="Max 用户粘贴 scx- 开头的 SendKey 即可。\n旧版用户在 Max 开启接管后，可继续使用原密钥或完整推送链接。",
+                ).grid(row=2, column=0, columnspan=2, sticky="w", pady=self._px(6))
+
+                def open_migration():
+                    try:
+                        if webbrowser.open_new_tab(MIGRATION_URL):
+                            return
+                    except (OSError, webbrowser.Error):
+                        pass
+                    messagebox.showinfo("旧版迁移", f"请在浏览器中打开 {MIGRATION_URL}", parent=window)
+
+                ttk.Button(dynamic, text="打开官方迁移页面", command=open_migration).grid(
+                    row=3, column=0, columnspan=2, sticky="w", pady=self._px(4),
+                )
 
             def reveal() -> None:
                 for key, entry in entries.items():
@@ -1530,6 +1576,8 @@ class MonitorGui:
                 try:
                     provider = next(key for key, label in CHANNEL_TYPES.items() if label == type_var.get())
                     config = {key: value.get() for key, value in variables.items()}
+                    if provider == "serverchan":
+                        config = input_config(config["sendkey"], config.get("uid", ""))
                     for key, field in fields.items():
                         if field.get("kind") == "json":
                             try:

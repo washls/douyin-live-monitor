@@ -396,7 +396,7 @@ def test_waiting_retry_ui_exposes_reason_time_and_notification():
 
 @pytest.mark.parametrize("outcome", ["success", "rejected", "timeout", "connection", "http500"])
 def test_actual_fault_notifier_submits_one_post(monkeypatch, outcome):
-    response = Mock()
+    response = Mock(status_code=200)
     response.json.return_value = {"code": 0 if outcome == "success" else 1}
     if outcome == "http500":
         response.status_code = 500

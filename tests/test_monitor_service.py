@@ -845,10 +845,10 @@ def test_authoritative_success_still_respects_metadata_rate_limit(monkeypatch):
 
 @pytest.mark.parametrize("asynchronous", [False, True])
 def test_daily_rejected_notification_is_submitted_once_per_minute(monkeypatch, asynchronous):
-    response = Mock()
+    response = Mock(status_code=200)
     response.json.return_value = {"code": 1}
     post = Mock(return_value=response)
-    monkeypatch.setattr("douyin_monitor.notifier.requests.post", post)
+    monkeypatch.setattr("requests.post", post)
     class FixedDateTime:
         @classmethod
         def now(cls):

@@ -6,9 +6,11 @@ import re
 from typing import Any, Mapping
 from urllib.parse import parse_qsl, urlsplit
 
+from .serverchan import parse_target
+
 
 CHANNEL_TYPES = {
-    "serverchan": "Server酱³",
+    "serverchan": "Server酱 Max（兼容旧版）",
     "pushplus": "PushPlus",
     "bark": "Bark",
     "feishu": "飞书",
@@ -28,8 +30,8 @@ def _field(key, label, default="", *, secret=False, required=False, kind="text")
 CHANNEL_FIELDS = {
     "serverchan": (
         _field("push_url", "完整推送 URL", secret=True),
-        _field("sendkey", "SendKey（兼容旧配置）", secret=True),
-        _field("uid", "UID（兼容旧配置）"),
+        _field("sendkey", "SendKey", secret=True),
+        _field("uid", "旧版 UID"),
     ),
     "pushplus": (
         _field("token", "Token", secret=True, required=True),
@@ -62,9 +64,6 @@ CHANNEL_FIELDS = {
 }
 
 CHANNEL_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
-SERVERCHAN_URL_PATTERN = re.compile(
-    r"https://([\w-]+)\.push\.ft07\.com/send/([\w-]+)\.send/?"
-)
 HEADER_NAME_PATTERN = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
 PROTECTED_HEADERS = {
     "host", "content-type", "content-length", "transfer-encoding", "connection",
@@ -159,17 +158,11 @@ def normalize_channel(mapping: Mapping[str, Any]) -> dict[str, Any]:
             else _text(value, field["label"], required=field["required"])
         )
     if channel_type == "serverchan":
-        if config["push_url"]:
-            match = SERVERCHAN_URL_PATTERN.fullmatch(config["push_url"])
-            if not match:
-                raise ValueError("无法解析推送 URL 格式")
-            config.update(push_url=config["push_url"].rstrip("/"), sendkey="", uid="")
-        elif not config["sendkey"]:
-            raise ValueError("Server酱³ 必须填写完整推送 URL 或 SendKey")
-        elif not re.fullmatch(r"[\w-]+", config["sendkey"]) or (
-            config["uid"] and not re.fullmatch(r"[\w-]+", config["uid"])
-        ):
-            raise ValueError("Server酱³ SendKey 或 UID 格式无效")
+        target = parse_target(**config)
+        if target.is_max:
+            config.update(push_url="", sendkey=target.sendkey, uid="")
+        elif config["push_url"]:
+            config.update(push_url=target.url, sendkey="", uid="")
     elif channel_type in {"bark", "ntfy"}:
         config["server_url"] = _url(config["server_url"], "服务地址", allow_http=True, base=True)
         if channel_type == "ntfy" and not re.fullmatch(r"[A-Za-z0-9_-]+", config["topic"]):
@@ -193,10 +186,8 @@ def _destination(channel: Mapping[str, Any]) -> tuple:
     channel_type = channel["type"]
     config = channel["config"]
     if channel_type == "serverchan":
-        if config["push_url"]:
-            match = SERVERCHAN_URL_PATTERN.fullmatch(config["push_url"])
-            return channel_type, match.group(1).lower(), match.group(2)
-        return channel_type, config["uid"].lower(), config["sendkey"]
+        target = parse_target(**config)
+        return channel_type, target.uid.lower(), target.sendkey
     if channel_type == "pushplus":
         return channel_type, config["token"], config["topic"]
     if channel_type in {"bark", "ntfy"}:
@@ -221,7 +212,8 @@ def normalize_push_config(mapping: Mapping[str, Any]) -> dict[str, Any]:
             sendkey = ""
         if push_url or sendkey:
             raw_channels = [{
-                "id": "legacy_serverchan", "type": "serverchan", "name": "Server酱³",
+                "id": "legacy_serverchan", "type": "serverchan",
+                "name": "Server酱 Max" if parse_target(push_url, sendkey, uid).is_max else "Server酱³",
                 "config": {"push_url": push_url, "sendkey": sendkey, "uid": uid},
             }]
     if not isinstance(raw_channels, list):

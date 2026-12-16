@@ -117,10 +117,10 @@ def send_douyin_notification(notifier, kind, live_url):
     ("https://www.iesdouyin.com/share/user/example-sec-uid", True),
 ])
 def test_douyin_notifications_use_supplied_url_and_identify_profile_fallback(monkeypatch, kind, live_url, profile):
-    response = Mock()
+    response = Mock(status_code=200)
     response.json.return_value = {"code": 0}
     post = Mock(return_value=response)
-    monkeypatch.setattr("douyin_monitor.notifier.requests.post", post)
+    monkeypatch.setattr("requests.post", post)
     notifier = ServerChanNotifier(sendkey="example-key", uid="example-uid")
     notifier.delivery_unknown = True
 

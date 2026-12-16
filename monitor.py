@@ -1,9 +1,6 @@
 #!/usr/bin/env python3
 """
-Douyin Live Monitor with Server酱³ Push Notifications
-
-Monitors multiple Douyin streamers and sends push notifications via
-Server酱³ when their live status changes.
+Live Monitor with multi-channel notifications including ServerChan Max and SC3.
 
 Usage:
     python monitor.py                  # Run with config.json
@@ -34,6 +31,7 @@ from douyin_monitor.monitor_types import StreamerStatus, WorkerPreparation
 from douyin_monitor.monitor_errors import ProfileLinkError
 from douyin_monitor.notifier import MultiChannelNotifier, ServerChanNotifier
 from douyin_monitor.push_config import CHANNEL_TYPES, has_push_targets, normalize_push_config
+from douyin_monitor.serverchan import input_config, needs_legacy_uid
 from douyin_monitor.streamer_config import (
     add_streamer,
     enabled_streamers,
@@ -60,7 +58,7 @@ def _get_runtime_dir() -> Path:
 
 
 # ===== Constants =====
-APP_VERSION = "1.9.0"
+APP_VERSION = "1.9.1"
 BASE_DIR = _get_runtime_dir()
 DEFAULT_CONFIG = BASE_DIR / "config.json"
 LOG_FILE = BASE_DIR / "monitor.log"
@@ -381,76 +379,42 @@ def _create_notifier(config: Dict[str, Any]) -> ServerChanNotifier:
 
 def is_serverchan_configured(config: Dict[str, Any]) -> bool:
     """Check if Server酱 is properly configured."""
-    push_url = config.get("push_url")
-    if push_url and push_url != "YOUR_PUSH_URL_HERE":
-        try:
-            ServerChanNotifier._parse_push_url(str(push_url))
-            return True
-        except ValueError:
-            return False
-    # Check if sendkey is set
-    if config.get("sendkey") and config["sendkey"] not in ("", "YOUR_SENDKEY_HERE"):
-        return True
-    return False
+    try:
+        return any(item["type"] == "serverchan" for item in normalize_push_config(config)["channels"])
+    except ValueError:
+        return False
 
 
 def prompt_serverchan_config(config_path: Path, config: Dict[str, Any]) -> Dict[str, Any]:
-    """
-    First-launch prompt: ask the user for their Server酱³ push URL.
+    """Compatibility prompt for callers configuring a single ServerChan destination."""
+    from getpass import getpass
 
-    Only called when no valid Server酱 configuration is found.
-    Saves the config back to disk after entry.
-
-    Returns:
-        Updated config dict.
-    """
-    print()
-    print("=" * 55)
-    print("       Server酱³ 推送配置 (首次运行)")
-    print("=" * 55)
-    print()
-    print("  需要配置 Server酱³ 才能接收开播通知到手机。")
-    print()
-    print("  获取方式:")
-    print("    1. 访问 https://sc3.ft07.com 微信扫码登录")
-    print("    2. 进入「发送消息」页面")
-    print("    3. 复制你的完整推送 URL")
-    print("       (格式: https://你的ID.push.ft07.com/send/你的SendKey.send)")
-    print()
-    print("  如果暂时不需要推送功能，可直接按 Enter 跳过。")
-    print()
+    print("Server酱 Max 推送配置（兼容旧版）")
+    print("在 https://max.ft07.com 复制 SendKey，旧版可到 https://max.ft07.com/mo3 开启接管。")
 
     while True:
         try:
-            url = input("请粘贴 Server酱³ 推送 URL: ").strip()
+            value = getpass("请粘贴 SendKey 或完整推送链接，直接回车跳过：").strip()
+            if not value:
+                break
+            uid = input("请输入旧版 UID：") if needs_legacy_uid(value) else ""
+            settings = input_config(value, uid)
         except (EOFError, KeyboardInterrupt):
             print("\n已取消，跳过推送配置")
-            url = ""
-
-        if not url:
-            print()
-            print("⚠️  未配置 Server酱³，将无法发送手机通知。")
-            print("   以后可以在 config.json 中手动配置。")
-            print()
             break
-
-        try:
-            ServerChanNotifier._parse_push_url(url)
-        except ValueError:
-            print("❌ URL 格式不正确，请粘贴完整的 HTTPS 推送 URL")
-            print("   格式示例: https://12345.push.ft07.com/send/SCTxxxxxx.send")
-            print()
+        except ValueError as exc:
+            print(exc)
         else:
-            config["push_url"] = url
-            config["sendkey"] = ""  # Will be parsed from URL
-            config["push_uid"] = ""  # Will be parsed from URL
-
-            # Save config
+            if "channels" in config:
+                config["channels"].append({
+                    "id": "legacy_serverchan", "type": "serverchan", "name": "Server酱",
+                    "config": settings,
+                })
+            else:
+                config.update(push_url=settings["push_url"], sendkey=settings["sendkey"], push_uid=settings["uid"])
             try:
                 save_config_atomic(config_path, config)
-                print()
-                print("✅ Server酱³ 配置已保存!")
-                print()
+                print("Server酱配置已保存")
             except OSError as e:
                 logger.warning(f"保存配置失败: {e}")
             break

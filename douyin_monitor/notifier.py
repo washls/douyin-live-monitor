@@ -1,9 +1,4 @@
-"""
-Server酱³ (ServerChan3) Notification Client
-
-Sends push notifications to mobile devices via Server酱³ API.
-API docs: https://doc2.ft07.com/zh/serverchan3
-"""
+"""Notification formatting and clients for ServerChan Max, SC3 and other channels."""
 
 import logging
 import re
@@ -11,20 +6,15 @@ import time
 from typing import Any, Dict, Mapping, Optional, Sequence
 from urllib.parse import urlsplit
 
-import requests
-
 from .platform_clients import platform_name
 from .push_channels import (
-    DeliveryReport, PushDispatcher, PushMessage, create_push_channel, markdown_to_text,
+    DeliveryReport, PushDispatcher, PushMessage, ServerChanChannel, create_push_channel, markdown_to_text,
 )
+from .serverchan import parse_target
 
 logger = logging.getLogger(__name__)
 
-# Server酱³ API base URL template
-# Format: https://<uid>.push.ft07.com/send/<sendkey>.send
-SERVERCHAN_URL_TEMPLATE = "https://{uid}.push.ft07.com/send/{sendkey}.send"
-
-# Retry settings
+# Deprecated constructor defaults. Transports never replay a POST.
 MAX_RETRIES = 3
 RETRY_DELAY = 5  # seconds
 
@@ -332,7 +322,7 @@ class NotificationFormatter:
 
     def verify_connection(self) -> bool:
         """
-        Verify the Server酱³ connection by sending a test message.
+        Verify the ServerChan connection by sending a test message.
 
         Returns:
             True if the test was successful
@@ -341,7 +331,7 @@ class NotificationFormatter:
             event_type="test", live_url="",
             title="🧪 直播监听器 - 连接测试",
             desp=(
-                "**直播监听器** 已成功连接到 Server酱³!\n\n"
+                "**直播监听器** Server酱推送测试\n\n"
                 f"- 测试时间: {time.strftime('%Y-%m-%d %H:%M:%S')}\n"
                 f"- 状态: ✅ 连接正常\n"
             ),
@@ -349,7 +339,7 @@ class NotificationFormatter:
         )
 
 class ServerChanNotifier(NotificationFormatter):
-    """Server酱³ notification client."""
+    """Compatibility client backed by the same transport as multi-channel delivery."""
 
     def __init__(
         self,
@@ -363,9 +353,9 @@ class ServerChanNotifier(NotificationFormatter):
         Initialize the notifier.
 
         Args:
-            sendkey: Server酱³ SendKey
+            sendkey: ServerChan Max or SC3 SendKey
             uid: User ID (parsed from push_url if not provided)
-            push_url: Full Server酱³ push URL (e.g. https://<uid>.push.ft07.com/send/<sendkey>.send)
+            push_url: Full ServerChan push URL containing a key
             retry_times: Deprecated compatibility option; POST is not replayed.
             retry_delay: Deprecated compatibility option; POST is not replayed.
         """
@@ -379,46 +369,19 @@ class ServerChanNotifier(NotificationFormatter):
         # the same event on the next polling round.
         self.delivery_unknown = False
 
-        # If a full push_url is provided, parse sendkey and uid from it
-        if push_url:
-            parsed = self._parse_push_url(push_url)
-            self.sendkey = parsed["sendkey"]
-            self.uid = parsed["uid"]
-            self.api_url = push_url
-        else:
-            self.sendkey = sendkey
-            if uid:
-                self.uid = uid
-            else:
-                self.uid = ""
-            self.api_url = SERVERCHAN_URL_TEMPLATE.format(
-                uid=self.uid, sendkey=self.sendkey
-            )
-
-        logger.debug("Server酱³ 通知器已初始化")
+        self._channel = ServerChanChannel({
+            "id": "legacy_serverchan", "type": "serverchan", "name": "Server酱",
+            "config": {"push_url": push_url or "", "sendkey": sendkey, "uid": str(uid or "")},
+        })
+        target = self._channel.target
+        self.sendkey = target.sendkey
+        self.uid = target.uid
+        self.api_url = target.url if self.uid else ""
 
     @staticmethod
     def _parse_push_url(url: str) -> Dict[str, str]:
-        """
-        Parse a full Server酱³ push URL to extract UID and SendKey.
-
-        Expected format: https://<uid>.push.ft07.com/send/<sendkey>.send
-
-        Returns:
-            dict with 'uid' and 'sendkey' keys.
-
-        Raises:
-            ValueError: if the URL format is not recognized.
-        """
-        # Match: https://<uid>.push.ft07.com/send/<sendkey>.send
-        # UID is typically numeric but may change; accept alphanumeric + hyphens
-        match = re.fullmatch(
-            r"https://([\w-]+)\.push\.ft07\.com/send/([\w-]+)\.send/?",
-            (url or "").strip(),
-        )
-        if match:
-            return {"uid": match.group(1), "sendkey": match.group(2)}
-        raise ValueError("无法解析推送 URL 格式")
+        target = parse_target(push_url=url or "")
+        return {"uid": target.uid, "sendkey": target.sendkey}
 
     def set_api_url(self, url: str) -> None:
         """Override the API URL without exposing credentials in logs."""
@@ -440,58 +403,16 @@ class ServerChanNotifier(NotificationFormatter):
              short: Optional[str] = None, *, event_type: str = "generic",
              live_url: str = "") -> bool:
         """Send one notification; never replay an ambiguous POST."""
-        self.delivery_unknown = False
-        payload: Dict[str, str] = {"title": title}
-        if desp:
-            payload["desp"] = desp
-        if tags:
-            payload["tags"] = tags
-        if short:
-            payload["short"] = short
+        self._channel.api_url = self.api_url
+        result = self._channel.send(PushMessage(
+            event_type=event_type, title=title, markdown=desp, live_url=live_url,
+            tags=tags or "", short=short or "",
+        ))
+        self.delivery_unknown = result.status == "unknown"
+        if result.status != "accepted":
+            logger.warning("Server酱推送未确认受理，不重试 (%s)", result.error_code)
+        return result.status == "accepted"
 
-        resp = None
-        try:
-            logger.info(f"发送通知 (单次尝试): title='{title[:50]}'")
-            # Use a one-shot request for notifications. A shared keep-alive
-            # connection can become stale during the 10-minute idle interval;
-            # requests.post creates and closes a short-lived session here.
-            resp = requests.post(
-                self.api_url,
-                json=payload,
-                headers={"Content-Type": "application/json;charset=utf-8"},
-                timeout=15, allow_redirects=False,
-            )
-            resp.raise_for_status()
-            try:
-                result = resp.json()
-            except ValueError:
-                logger.error("ServerChan 返回了非 JSON 响应，不重试")
-                return False
-            if result.get("code", -1) == 0:
-                logger.info("通知服务已受理消息")
-                return True
-            logger.warning("ServerChan 明确拒绝消息，不重试")
-            return False
-        except requests.HTTPError as e:
-            if resp is None:
-                resp = e.response
-            status_code = e.response.status_code if e.response is not None else 0
-            if status_code >= 500:
-                self.delivery_unknown = True
-            logger.warning("通知 HTTP 错误 (%s)，不重试", status_code)
-        except (requests.Timeout, requests.ConnectionError) as e:
-            self.delivery_unknown = True
-            logger.warning("通知传输结果未知，不重试 (%s)", type(e).__name__)
-        except Exception as e:
-            self.delivery_unknown = True
-            logger.warning("通知发送异常，不重试 (%s)", type(e).__name__)
-        finally:
-            if resp is not None:
-                try:
-                    resp.close()
-                except Exception as e:
-                    logger.warning("通知响应关闭异常 (%s)", type(e).__name__)
-        return False
 
 class MultiChannelNotifier(NotificationFormatter):
     """Reuse notification formatting while broadcasting to selected targets."""
