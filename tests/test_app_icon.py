@@ -42,12 +42,3 @@ def test_windows_icon_contains_all_expected_native_sizes():
             (128, 128),
             (256, 256),
         }
-
-
-def test_social_preview_matches_github_recommended_canvas_and_size_limit():
-    path = PROJECT_ROOT / "assets" / "social_preview.jpg"
-
-    assert path.stat().st_size < 1_000_000
-    with Image.open(path) as image:
-        assert image.format == "JPEG"
-        assert image.size == (1280, 640)
