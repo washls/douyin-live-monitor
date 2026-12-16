@@ -60,7 +60,7 @@ class TrayController:
             self.icon = pystray.Icon(
                 "douyin-live-monitor",
                 icon=create_tray_image(),
-                title="抖音直播监听器",
+                title="直播监听器",
                 menu=menu,
             )
             self.thread = threading.Thread(

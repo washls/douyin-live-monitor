@@ -10,9 +10,19 @@ import pytest
 
 from douyin_monitor import douyin_client
 from douyin_monitor.douyin_client import DouyinClient, compact_log_preview
+from douyin_monitor.platform_clients import DouyinAdapter
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+SOURCES = {
+    "api": "check_live_by_api",
+    "webcast_info_by_user": "check_live_by_webcast_info_by_user",
+    "html": "check_live_by_html",
+    "ies_api": "check_live_by_iesdouyin_api",
+    "webcast_api": "check_live_by_webcast_api",
+    "ies_share": "check_live_by_iesdouyin_share_page",
+    "room_page": "check_live_by_room_page",
+}
 
 
 def test_source_runtime_files_stay_at_project_root():
@@ -91,7 +101,7 @@ def build_client_with_stale_session(monkeypatch, replacement_session):
     return client, stale_session
 
 
-def test_empty_profile_api_response_rebuilds_session_and_recovers(monkeypatch):
+def test_empty_profile_api_response_rebuilds_session_for_next_round(monkeypatch):
     replacement = FakeSession(
         [
             FakeResponse(
@@ -110,8 +120,12 @@ def test_empty_profile_api_response_rebuilds_session_and_recovers(monkeypatch):
         monkeypatch, replacement
     )
 
-    result = client.check_live_by_api("sec-test")
+    first = client.check_live_by_api("sec-test")
+    assert first["determined"] is False
+    assert first["error"] == "profile_api_empty_response"
+    assert len(replacement.api_responses) == 1
 
+    result = client.check_live_by_api("sec-test")
     assert result["is_live"] is True
     assert result["nickname"] == "恢复主播"
     assert result["determined"] is True
@@ -203,6 +217,7 @@ def test_unavailable_primary_api_does_not_become_confirmed_offline(monkeypatch):
 def test_unverified_share_link_is_indeterminate(monkeypatch):
     client = DouyinClient()
     monkeypatch.setattr(client, "_ensure_cookies", lambda: True)
+    monkeypatch.setattr(client.session, "get", Mock(side_effect=requests.Timeout()))
     def resolve(_url):
         client._cached_room_id = "123"
         return "https://webcast.amemv.com/reflow/123"
@@ -212,14 +227,15 @@ def test_unverified_share_link_is_indeterminate(monkeypatch):
     monkeypatch.setattr(
         client,
         "check_live_by_iesdouyin_api",
-        lambda _uid: {"is_live": False, "nickname": ""},
+        lambda _uid: {"is_live": False, "nickname": "仅昵称", "method": "ies_api"},
     )
 
     result = client.check_live(target_url="https://v.douyin.com/a/")
 
     assert result["is_live"] is False
     assert result["indeterminate"] is True
-    assert result["method"] == "link_unverified"
+    assert result["methods_tried"] == list(SOURCES)
+    assert result["room_id"] == "123"
 
 
 def test_redirect_rejects_private_or_untrusted_targets(monkeypatch):
@@ -286,6 +302,138 @@ def test_dual_offline_short_circuits_ordinary_poll(monkeypatch):
     assert calls == ["api", "webcast_info_by_user"]
 
 
+@pytest.mark.parametrize("votes,expected", [
+    ("LL", True), ("LO", True), ("OL", True),
+    ("L?OO???", False), ("?LOO???", False),  # Four unknowns, offline majority.
+    ("??LLO??", True), ("?LOLO??", True),    # Live majority and tie.
+    ("?LLLLLO", True), ("?OOOOOL", False),
+    ("??LL???", None), ("?O????O", None), ("???????", None),
+    ("OO?????", None), ("OOLLL??", True),   # Periodic full checks vote too.
+])
+def test_seven_source_vote_and_call_order(monkeypatch, votes, expected):
+    client = DouyinClient()
+    monkeypatch.setattr(client, "_ensure_cookies", lambda: True)
+    calls = []
+
+    def check(arg, *, name, expected_sec_uid=None):
+        calls.append(name)
+        if name == "room_page":
+            assert (arg, expected_sec_uid) == ("101", "test")
+        else:
+            assert arg == "test"
+        vote = votes[len(calls) - 1]
+        return {**_offline(name), "is_live": vote == "L", "determined": vote != "?",
+                "error": "unavailable" if vote == "?" else "",
+                "room_id": "202", "web_rid": "101", "title": name if vote == "L" else ""}
+
+    for name, attr in SOURCES.items():
+        monkeypatch.setattr(client, attr, lambda arg, name=name, **kw: check(arg, name=name, **kw))
+    try:
+        result = client.check_live(sec_uid="test")
+        assert calls == result["methods_tried"] == list(SOURCES)[:len(votes)]
+        if expected is None:
+            assert result["indeterminate"] and result["error"] and not result["is_live"]
+        else:
+            assert result["is_live"] is expected and result["determined"]
+            assert not result.get("indeterminate") and not result.get("error")
+            if expected:
+                assert result["title"] == calls[votes.index("L")]
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize("room_id,web_rid", [("", ""), ("", "101"), ("202", ""), ("0", "101")])
+def test_missing_room_identifier_counts_as_fifth_unknown(monkeypatch, room_id, web_rid):
+    client = DouyinClient()
+    monkeypatch.setattr(client, "_ensure_cookies", lambda: True)
+    for name, attr in SOURCES.items():
+        result = {**_offline(name), "determined": name in {"api", "html"},
+                  "room_id": room_id, "web_rid": web_rid}
+        monkeypatch.setattr(client, attr, Mock(return_value=result))
+    try:
+        result = client.check_live(sec_uid="test")
+        assert result["indeterminate"]
+        assert result["methods_tried"] == list(SOURCES)
+        client.check_live_by_room_page.assert_not_called()
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize("name", SOURCES)
+@pytest.mark.parametrize("state", ["live", "offline", "missing", "invalid", "wrong_user", "failed"])
+def test_strategy_evidence_is_bound_to_explicit_status(monkeypatch, name, state):
+    client = DouyinClient()
+    monkeypatch.setattr(client, "_generate_a_bogus", lambda _params: {})
+    uid = "other" if state == "wrong_user" else "test"
+    user = {"sec_uid": uid, "nickname": "示例主播"}
+    room = {"owner": user, "id_str": "202"}
+    if state != "missing":
+        user["live_status"] = {"offline": "0", "invalid": "bad"}.get(state, 1)
+        room["status"] = {"offline": 4, "invalid": True}.get(state, 2)
+    payload = {
+        "api": {"status_code": 0, "user": user},
+        "webcast_info_by_user": {"status_code": 0, "data": {"room": room}},
+        "ies_api": {"status_code": 0, "user_info": user},
+        "webcast_api": {"status_code": 0, "data": user},
+    }.get(name)
+    data = json.dumps({"user": user})
+    page = (f'<script id="RENDER_DATA">{data}</script>' if name == "html"
+            else f"<script>window.__INITIAL_STATE__ = {data};</script>") + "x" * 6000
+    url = ("https://www.douyin.com/user/test" if name == "html"
+           else "https://www.iesdouyin.com/share/user/test")
+    response = FakeResponse(payload=payload, text=page, url=url)
+    get = Mock(return_value=response)
+    read_room = Mock(return_value=live_room_page(sec_uid=uid, room=room))
+    if state == "failed":
+        get.side_effect = read_room.side_effect = requests.Timeout()
+    monkeypatch.setattr(client.session, "get", get)
+    monkeypatch.setattr(client, "_get_live_room_page", read_room)
+    try:
+        if name == "room_page":
+            result = client.check_live_by_room_page("100000001", expected_sec_uid="test")
+            assert read_room.call_count == 1
+        else:
+            result = getattr(client, SOURCES[name])("test")
+            assert get.call_count == 1
+        expected = state if state in {"live", "offline"} else "unknown"
+        assert client._evidence(result).decision.value == expected
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize("name", ["html", "ies_share"])
+@pytest.mark.parametrize("html", [
+    '直播中 <a href="https://live.douyin.com/101">正在直播</a>',
+    '<script id="RENDER_DATA">{"recommend":{"live_status":1}}</script>',
+    '<title>安全验证</title><script>window.__INITIAL_STATE__={"user":{"live_status":1}};</script>',
+    '<script>window.__INITIAL_STATE__={"user":{"live_status":1}BROKEN;</script>',
+])
+def test_page_text_recommendations_and_challenges_do_not_vote(name, html):
+    client = DouyinClient()
+    url = ("https://www.douyin.com/user/test" if name == "html"
+           else "https://www.iesdouyin.com/share/user/test")
+    client.session.get = Mock(return_value=FakeResponse(url=url, text=html + "x" * 6000))
+    try:
+        result = getattr(client, SOURCES[name])("test")
+        assert client._evidence(result).decision.value == "unknown"
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize("response", [
+    FakeResponse(status_code=404), FakeResponse(payload={"data": None}),
+    FakeResponse(payload={"data": {}}), FakeResponse(payload={"data": []}),
+    FakeResponse(payload={"status_code": 1, "data": {"room": {"status": 2}}}),
+])
+def test_info_by_user_unusable_response_does_not_vote(response):
+    client = DouyinClient()
+    client.session.get = Mock(return_value=response)
+    try:
+        assert client._evidence(client.check_live_by_webcast_info_by_user("test")).decision.value == "unknown"
+    finally:
+        client.close()
+
+
 def test_every_tenth_dual_offline_poll_runs_full_chain(monkeypatch):
     client = DouyinClient()
     calls = []
@@ -302,7 +450,101 @@ def test_every_tenth_dual_offline_poll_runs_full_chain(monkeypatch):
     assert calls.count("api") == 10
 
 
-def test_full_chain_budget_stops_launching_later_strategies(monkeypatch):
+def test_dual_offline_time_deadline_is_still_five_minutes(monkeypatch):
+    client = DouyinClient()
+    calls = []
+    _configure_detection_stubs(monkeypatch, client, calls)
+    client._last_full_check_at = 100
+    try:
+        client._monotonic = lambda: 399
+        assert client.check_live(sec_uid="test")["method"] == "dual_source"
+        client._monotonic = lambda: 400
+        assert client.check_live(sec_uid="test")["method"] == "full_check"
+        assert calls.count("api") == 2 and calls.count("html") == 1
+    finally:
+        client.close()
+
+
+def test_full_round_recovers_on_third_explicit_vote_without_repeating_requests(monkeypatch):
+    adapter = DouyinAdapter()
+    client = adapter.client
+    url = "https://www.douyin.com/user/synthetic_user"
+    monkeypatch.setattr(client, "resolve_short_link", lambda target: target)
+    monkeypatch.setattr(client, "_ensure_cookies", lambda: True)
+    monkeypatch.setattr(client, "_generate_a_bogus", lambda _params: {})
+    monkeypatch.setattr(client, "_validate_redirect_target", lambda target: target)
+    monkeypatch.setattr(client, "_refresh_auth_session", Mock(return_value=True))
+    try:
+        for status, expected in [(None, "unknown"), (4, "offline"), (2, "live")]:
+            room = {} if status is None else {"status": status}
+            responses = [
+                FakeResponse(text=""),
+                FakeResponse(payload={"data": {"room": {"status": 2, "id_str": "200000001",
+                                                         "web_rid": "100000001"}}}),
+                FakeResponse(url=url, text='<script id="RENDER_DATA">{"app":{"userInfo":'
+                             '{"user":{"live_status":0}}}}</script>' + "x" * 6000),
+                FakeResponse(payload={"status_code": 0, "user_info": {"nickname": "示例"}}),
+                FakeResponse(payload={"status_code": 1, "data": {"live_status": 1}}),
+                FakeResponse(status_code=403),
+                RoomResponse(text=live_room_page(room=room)),
+            ]
+            get = Mock(side_effect=responses)
+            monkeypatch.setattr(client.session, "get", get)
+            result = adapter.check(url)
+            assert result["status"] == expected
+            assert result["indeterminate"] is (expected == "unknown")
+            assert bool(result.get("error")) is (expected == "unknown")
+            assert result["session_id"] == "200000001"
+            assert result["live_url"] == "https://live.douyin.com/100000001"
+            assert result["methods_tried"] == list(SOURCES)
+            assert get.call_count == len({call.args[0] for call in get.call_args_list}) == 7
+            assert responses[-1].closed
+    finally:
+        adapter.close()
+
+
+@pytest.mark.parametrize("status", [False, "1", 3])
+def test_wrongly_typed_or_unknown_room_status_does_not_create_live_vote(status):
+    client = DouyinClient()
+    client.session.get = Mock(return_value=FakeResponse(payload={"data": {"room": {"status": status}}}))
+    try:
+        result = client.check_live_by_webcast_info_by_user("test")
+        assert client._evidence(result).decision.value == ("offline" if status == 3 else "unknown")
+    finally:
+        client.close()
+
+
+def test_untrusted_optional_room_redirect_is_an_unknown_vote(monkeypatch):
+    response = RoomResponse(status_code=302, headers={"Location": "https://untrusted.invalid/101"})
+    client, calls = room_client(monkeypatch, [response])
+    try:
+        result = client.check_live_by_room_page("101", expected_sec_uid="test")
+        assert client._evidence(result).decision.value == "unknown"
+        assert response.closed and len(calls) == 1
+    finally:
+        client.close()
+
+
+def test_direct_room_resolution_supplies_web_number_only_for_matching_user(monkeypatch):
+    client, calls = room_client(monkeypatch, [
+        RoomResponse(text=live_room_page()),
+        RoomResponse(text=live_room_page(room={"status": 4})),
+    ])
+    _configure_detection_stubs(monkeypatch, client, [])
+    monkeypatch.setattr(client, "check_live_by_api", lambda _uid: {
+        **_offline("api"), "room_id": "200000001", "determined": False,
+    })
+    try:
+        client.resolve_live_room_url("https://live.douyin.com/100000001")
+        client.check_live(sec_uid="synthetic_user")
+        assert [call[0] for call in calls] == ["https://live.douyin.com/100000001"] * 2
+        client.check_live(sec_uid="other")
+        assert len(calls) == 2
+    finally:
+        client.close()
+
+
+def test_slow_full_chain_still_visits_each_source_once(monkeypatch):
     client = DouyinClient()
     calls = []
     _configure_detection_stubs(monkeypatch, client, calls)
@@ -313,14 +555,14 @@ def test_full_chain_budget_stops_launching_later_strategies(monkeypatch):
             **_offline("api"), "determined": False, "error": "unavailable"
         },
     )
-    ticks = iter([0.0, 0.0, 0.0, 46.0])
+    ticks = iter(range(0, 1000, 46))
     client._monotonic = lambda: next(ticks)
 
     result = client.check_live(sec_uid="sec-test")
 
-    assert result["indeterminate"] is True
-    assert result["error"] == "full_check_budget_exhausted"
-    assert calls == ["api", "webcast_info_by_user", "html"]
+    assert result["determined"] and not result["is_live"]
+    assert calls == list(SOURCES)[:-1]
+    assert result["methods_tried"] == list(SOURCES)
 
 
 def test_profile_page_is_fetched_once_and_captcha_is_not_decisive(monkeypatch):
@@ -581,10 +823,14 @@ def test_full_chain_binds_room_page_to_requested_anchor(monkeypatch):
     client, _calls = room_client(monkeypatch, [response])
     _configure_detection_stubs(monkeypatch, client, [])
     monkeypatch.setattr(client, "check_live_by_api", lambda _uid: {
-        **_offline("api"), "determined": False, "web_rid": "100000001",
+        **_offline("api"), "determined": False, "web_rid": "100000001", "room_id": "200000001",
     })
+    # Two offline votes. A mismatched room must leave five unknowns.
+    for name in ("iesdouyin_api", "webcast_api", "iesdouyin_share_page"):
+        monkeypatch.setattr(client, "check_live_by_" + name, lambda _uid: {"is_live": False})
     try:
         result = client.check_live(sec_uid="synthetic_user")
+        assert response.closed
         assert result["is_live"] is False
         assert result["indeterminate"] is True
         assert result["nickname"] != "other"
@@ -605,7 +851,11 @@ def test_full_chain_retains_room_access_classification_and_offline_evidence(
     _configure_detection_stubs(monkeypatch, client, [])
     monkeypatch.setattr(client, "check_live_by_api", lambda _uid: {
         **_offline("api"), "determined": confirmed_offline, "web_rid": "100000001",
+        "room_id": "200000001",
     })
+    # Two other offline votes remain. Vary the third deciding vote.
+    for name in ("iesdouyin_api", "webcast_api", "iesdouyin_share_page"):
+        monkeypatch.setattr(client, "check_live_by_" + name, lambda _uid: {"is_live": False})
     try:
         result = client.check_live(sec_uid="synthetic_user")
         assert result["is_live"] is False
@@ -668,7 +918,8 @@ def test_short_link_room_cache_contains_only_internal_reflow_id(monkeypatch, cac
 ])
 def test_html_live_link_fallback_never_uses_web_number_as_session(monkeypatch, share_link, internal_room):
     client = DouyinClient()
-    page = '<a href="https://live.douyin.com/100000001">直播中</a>' + share_link + "x" * 6000
+    page = ('<script id="RENDER_DATA">{"user":{"sec_uid":"test","live_status":1}}</script>'
+            '<a href="https://live.douyin.com/100000001">直播中</a>' + share_link + "x" * 6000)
     client.session.get = lambda *_a, **_kw: FakeResponse(text=page, url="https://www.douyin.com/user/test")
     try:
         result = client.check_live_by_html("test")

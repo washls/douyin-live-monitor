@@ -1,17 +1,4 @@
-"""
-Douyin Live Status Client
-
-Detects whether a Douyin user is currently live streaming.
-Uses multiple detection methods with automatic fallback.
-
-Detection methods (tried in order):
-  1. HTML page parsing (douyin.com user profile)
-  2. IES share page parsing (iesdouyin.com/share/user/)
-  3. IES API v2 (iesdouyin.com/web/api/v2/user/info/)
-  4. Douyin API (douyin.com/aweme/v1/web/user/profile/other/)
-  5. Webcast room check (live.douyin.com/webcast/)
-  6. Live room page direct access
-"""
+"""Douyin live status detection with two primary sources and seven-source voting."""
 
 import json
 import ipaddress
@@ -52,13 +39,6 @@ _RE_INITIAL_STATE_BARE = re.compile(
 _RE_PACE_F = re.compile(r'self\.__pace_f\s*=\s*(\[.*?\]);', re.DOTALL)
 
 _RE_NICKNAME = re.compile(r'"nickname"\s*:\s*"([^"]+)"')
-_RE_NICK_NAME = re.compile(r'"nick_name"\s*:\s*"([^"]+)"')
-_RE_UNIQUE_ID = re.compile(r'"unique_id"\s*:\s*"([^"]+)"')
-_RE_LIVE_STATUS = re.compile(r'"live_status"\s*:\s*([1-9]\d*)')
-_RE_STATUS_2 = re.compile(r'"status"\s*:\s*2\b')
-_RE_SEC_UID_IN_HTML = re.compile(r'"sec_uid"\s*:\s*"([^"]+)"')
-_RE_TITLE = re.compile(r'"title"\s*:\s*"([^"]+)"')
-
 _RE_SCRIPT_TAGS = re.compile(r'<script[^>]*>(.*?)</script>', re.DOTALL)
 _RE_NEXT_DATA = re.compile(r'id="__NEXT_DATA__"[^>]*>(.*?)</script>', re.DOTALL)
 _RE_WINDOW_DATA = re.compile(
@@ -93,7 +73,6 @@ _MAX_REDIRECTS = 5
 _ALLOWED_REDIRECT_DOMAINS = ("douyin.com", "iesdouyin.com", "amemv.com")
 _FULL_CHECK_INTERVAL_SECONDS = 300.0
 _FULL_CHECK_EVERY_OFFLINE_ROUNDS = 10
-_FULL_CHECK_BUDGET_SECONDS = 45.0
 _ROOM_PAGE_BUDGET_SECONDS = 15.0
 _MAX_ROOM_PAGE_BYTES = 4 * 1024 * 1024
 _ROOM_CHALLENGE = re.compile(
@@ -118,6 +97,125 @@ class DetectionEvidence:
     method: str
     result: Dict[str, Any]
     reason: str = ""
+
+
+def _room_number(value: Any) -> str:
+    """Keep only positive decimal identifiers, never bools or placeholders."""
+    raw = str(value or "")
+    return raw if re.fullmatch(r"[0-9]{1,32}", raw) and raw.strip("0") else ""
+
+
+def _api_success(data: Any, *, require_code: bool = False) -> bool:
+    if not isinstance(data, dict):
+        return False
+    code = data.get("status_code", None if require_code else 0)
+    return type(code) is int and code == 0
+
+
+def _room_state(value: Any) -> Optional[bool]:
+    if type(value) is int and value in (2, 3, 4):
+        return value == 2
+    return None
+
+
+def _user_state(user: dict, room: dict, *, webcast: bool = False) -> Optional[bool]:
+    """Accept explicit flags only. Missing, malformed or conflicting evidence abstains."""
+    states = set()
+    if "live_status" in user:
+        value = user["live_status"]
+        if type(value) not in (str, int) or str(value) not in ("0", "1"):
+            return None
+        states.add(str(value) == "1")
+    for key in ("is_living", "living", "on_live"):
+        if key in user:
+            value = str(user[key]).lower()
+            if value not in ("0", "1", "false", "true"):
+                return None
+            states.add(value in ("1", "true"))
+    if "status" in room:
+        states.add(_room_state(room["status"]))
+    elif webcast and not states and "status" in user:
+        states.add(_room_state(user["status"]))
+    return states.pop() if len(states) == 1 else None
+
+
+def _read_user(result: Dict[str, Any], user: Any, sec_uid: str, *,
+               page_room: Any = None, webcast: bool = False) -> None:
+    """Bind status and metadata to the requested profile, even when status is absent."""
+    if not isinstance(user, dict) or not user:
+        return
+    room = (user.get("room") or user.get("live_room") or user.get("room_data")
+            or page_room or {})
+    if not isinstance(room, dict):
+        room = {}
+    for identity in (user, room.get("owner"), room.get("anchor")):
+        if isinstance(identity, dict) and identity.get("sec_uid", sec_uid) != sec_uid:
+            return
+    result["nickname"] = str(user.get("nickname") or "")
+    result["title"] = str(room.get("title") or room.get("room_title") or "")
+    result["room_id"] = _room_number(
+        room.get("room_id") or room.get("id_str") or room.get("rid")
+        or user.get("room_id") or user.get("room_id_str")
+    )
+    web_rid = _room_number(user.get("web_rid") or room.get("web_rid"))
+    if web_rid:
+        result["web_rid"] = web_rid
+    state = _user_state(user, room, webcast=webcast)
+    result["determined"] = state is not None
+    result["is_live"] = state is True
+
+
+def _page_is_trusted(html: str, final_url: str, sec_uid: str) -> bool:
+    parsed = urlparse(final_url)
+    if parsed.scheme != "https" or parsed.hostname not in (
+        "www.douyin.com", "douyin.com", "www.iesdouyin.com", "iesdouyin.com",
+    ):
+        return False
+    return (
+        parsed.path.rstrip("/") in (f"/user/{sec_uid}", f"/share/user/{sec_uid}")
+        and not _ROOM_CHALLENGE.search(html)
+        and "captcha" not in html[:20000].lower()
+        and len(set(_RE_ROOM_ID_LIVE.findall(html))) <= 1
+        and len(set(_RE_ROOM_ID_REFLOW.findall(html))) <= 1
+    )
+
+
+def _read_page_user(result: Dict[str, Any], html: str, sec_uid: str) -> None:
+    """Read known profile containers only, never page text or recommendation lists."""
+    for pattern in (_RE_RENDER_DATA, _RE_INITIAL_STATE_SCRIPT, _RE_INITIAL_STATE_BARE,
+                    _RE_WINDOW_DATA, _RE_NEXT_DATA, _RE_PACE_F):
+        match = pattern.search(html)
+        if not match:
+            continue
+        raw = match.group(1)
+        data = json.loads(unquote(raw) if pattern is _RE_RENDER_DATA else raw)
+        for root in data if isinstance(data, list) else [data]:
+            if not _api_success(root):
+                continue
+            props = root.get("props")
+            page = None
+            if isinstance(props, dict):
+                page = props.get("pageProps") or props.get("page_props")
+            for container in (root.get("app"), page, root):
+                if not isinstance(container, dict):
+                    continue
+                profile = container.get("profile")
+                user = (container.get("userInfo") or container.get("user") or container.get("authorInfo")
+                        or (profile.get("user", profile) if isinstance(profile, dict) else None))
+                if isinstance(user, dict) and isinstance(user.get("user"), dict):
+                    user = user["user"]
+                if not user and container.get("sec_uid") == sec_uid:
+                    user = container
+                if not isinstance(user, dict) or not user:
+                    continue
+                room = root.get("room") or root.get("live_room") or root.get("roomInfo")
+                _read_user(result, user, sec_uid, page_room=room)
+                if result["is_live"] and not result["room_id"]:
+                    reflow = _RE_ROOM_ID_REFLOW.search(html)
+                    if reflow:
+                        result["room_id"] = _room_number(reflow[1])
+                return
+
 
 # Default browser-like headers
 DEFAULT_HEADERS = {
@@ -175,6 +273,7 @@ class DouyinClient:
 
         self._cached_sec_uid: Optional[str] = None
         self._cached_room_id: str = ""
+        self._resolved_web_room: tuple[str, str] = ("", "")
         self._cached_user_info: Dict[str, Any] = {}
         self._cookies_initialized = False
         self._last_auth_refresh_at = float("-inf")
@@ -322,22 +421,13 @@ class DouyinClient:
                 },
             )
             resp.raise_for_status()
+            if resp.status_code != 200:
+                return "", resp.url, False
             self._cache_profile_html(url, resp.text)
             self._profile_final_url_cache[url] = resp.url
         html = self._profile_html_cache[url]
         final_url = self._profile_final_url_cache.get(url, url)
-        lower_url = final_url.lower()
-        lower_sample = html[:20000].lower()
-        trustworthy = (
-            len(html) >= 5000
-            and "verify" not in lower_url
-            and "captcha" not in lower_url
-            and "captcha" not in lower_sample
-        )
-        # Web room numbers and internal session IDs occupy different namespaces.
-        if (len(set(_RE_ROOM_ID_LIVE.findall(html))) > 1
-                or len(set(_RE_ROOM_ID_REFLOW.findall(html))) > 1):
-            trustworthy = False
+        trustworthy = len(html) >= 5000 and _page_is_trusted(html, final_url, sec_uid)
         render_match = _RE_RENDER_DATA.search(html)
         if render_match:
             try:
@@ -350,12 +440,12 @@ class DouyinClient:
     def _evidence(result: Dict[str, Any]) -> DetectionEvidence:
         """Normalize a strategy's legacy dictionary into tri-state evidence."""
         method = str(result.get("method") or "unknown")
-        if result.get("is_live") is True:
-            decision = LiveDecision.LIVE
-        elif result.get("determined") is True:
-            decision = LiveDecision.OFFLINE
-        else:
-            decision = LiveDecision.UNKNOWN
+        decision = LiveDecision.UNKNOWN
+        if not result.get("error") and not result.get("indeterminate"):
+            if result.get("is_live") is True and result.get("determined", True) is True:
+                decision = LiveDecision.LIVE
+            elif result.get("is_live") is False and result.get("determined") is True:
+                decision = LiveDecision.OFFLINE
         return DetectionEvidence(
             decision=decision,
             method=method,
@@ -603,6 +693,7 @@ class DouyinClient:
             raise ProfileAccessError("抖音直播间暂未提供唯一主播身份")
         sec_uid, nickname = next(iter(matches.items()))
         self._cached_sec_uid = sec_uid
+        self._resolved_web_room = (sec_uid, expected_web_rid)
         return {"sec_uid": sec_uid, "nickname": nickname, "web_rid": expected_web_rid,
                 "url": f"https://www.douyin.com/user/{sec_uid}"}
 
@@ -654,341 +745,58 @@ class DouyinClient:
             return {"a_bogus": "", "msToken": ""}
 
     def check_live_by_html(self, sec_uid: str) -> Dict[str, Any]:
-        """
-        Method 1: Check live status by parsing the user profile page HTML.
-        Parses embedded JSON data (RENDER_DATA, __INITIAL_STATE__, etc.)
-
-        Args:
-            sec_uid: User's sec_uid
-
-        Returns:
-            Dict with live status info
-        """
-        result = {
-            "is_live": False,
-            "room_id": "",
-            "title": "",
-            "nickname": "",
-            "method": "html",
-        }
-
+        """Read the requested profile's structured live state."""
+        result = self._empty_result("html")
         try:
-            logger.debug("[HTML检测] 访问用户主页")
-            html, final_url, trustworthy = self._get_profile_page(sec_uid)
-
-            logger.debug(f"[HTML检测] 最终URL: {final_url}")
-            logger.debug(f"[HTML检测] 页面大小: {len(html)} bytes")
-
-            # Check if we got redirected to a captcha/login page
-            if "verify" in final_url.lower() or "captcha" in final_url.lower():
-                logger.warning("[HTML检测] 页面被重定向到验证页面（反爬拦截）")
-                self._dump_debug("html_captcha_redirect", html)
-            elif len(html) < 5000:
-                logger.warning(
-                    f"[HTML检测] 页面内容过短 ({len(html)} bytes)，可能是反爬页面"
-                )
-                self._dump_debug("html_short_response", html)
+            html, _, trustworthy = self._get_profile_page(sec_uid)
             if not trustworthy:
-                result["determined"] = False
                 result["error"] = "profile_page_untrusted"
                 return result
-
-            # === Approach 1: RENDER_DATA (SSR embedded JSON) ===
-            render_match = _RE_RENDER_DATA.search(html)
-
-            if render_match:
-                try:
-                    data_str = unquote(render_match.group(1))
-                    data = json.loads(data_str)
-
-                    # Try multiple paths through the data
-                    if isinstance(data, dict):
-                        # Extract room info at top level
-                        for room_key in ["room", "live_room", "roomInfo"]:
-                            room = data.get(room_key, {})
-                            if isinstance(room, dict):
-                                rid = room.get("room_id", "") or room.get("id_str", "")
-                                if rid:
-                                    result["room_id"] = str(rid)
-                                result["title"] = room.get("title", "") or room.get("room_title", "")
-
-                        # Navigate app data
-                        app_data = data.get("app", data)
-                        if isinstance(app_data, dict):
-                            # Try nested paths for user info
-                            for path in [
-                                ["userInfo"],
-                                ["user"],
-                                ["profile", "user"],
-                                ["userInfo", "user"],
-                            ]:
-                                user_info = app_data
-                                for key in path:
-                                    user_info = user_info.get(key, {}) if isinstance(user_info, dict) else {}
-                                if isinstance(user_info, dict) and user_info.get("nickname"):
-                                    result["nickname"] = user_info.get("nickname", "")
-                                    live_status = user_info.get("live_status", 0)
-                                    status = user_info.get("status", 0)
-                                    if (live_status and int(live_status) != 0) or \
-                                       (status and int(status) == 2):
-                                        result["is_live"] = True
-                                    break
-
-                        # Also check top-level keys
-                        for info_key in ["userInfo", "user", "authorInfo"]:
-                            user_info = data.get(info_key, {})
-                            if isinstance(user_info, dict) and user_info.get("nickname"):
-                                if not result["nickname"]:
-                                    result["nickname"] = user_info.get("nickname", "")
-                                live_status = user_info.get("live_status", 0)
-                                if live_status and int(live_status) != 0:
-                                    result["is_live"] = True
-                                break
-
-                    self._dump_debug("html_render_data", data, is_json=True)
-
-                except (json.JSONDecodeError, KeyError, TypeError) as e:
-                    logger.debug(f"[HTML检测] RENDER_DATA 解析失败: {e}")
-
-            # === Approach 2: __INITIAL_STATE__ ===
-            if not result["nickname"]:
-                state_match = _RE_INITIAL_STATE_SCRIPT.search(html)
-                if not state_match:
-                    state_match = _RE_INITIAL_STATE_BARE.search(html)
-                if state_match:
-                    try:
-                        state = json.loads(state_match.group(1))
-                        self._dump_debug("html_initial_state", state, is_json=True)
-                        if isinstance(state, dict):
-                            user_info = state.get("userInfo", {}) or state.get("user", {})
-                            if isinstance(user_info, dict):
-                                if not result["nickname"]:
-                                    result["nickname"] = user_info.get("nickname", "")
-                                live_status = user_info.get("live_status", 0)
-                                if live_status and int(live_status) != 0:
-                                    result["is_live"] = True
-                                # Check room data
-                                room = user_info.get("room", {}) or user_info.get("live_room", {})
-                                if isinstance(room, dict):
-                                    rid = room.get("room_id", "") or room.get("id_str", "")
-                                    if rid:
-                                        result["room_id"] = str(rid)
-                                    result["title"] = room.get("title", "")
-                    except (json.JSONDecodeError, TypeError):
-                        pass
-
-            # === Approach 3: self.__pace_f array (newer Douyin pages) ===
-            if not result["nickname"]:
-                pace_match = _RE_PACE_F.search(html)
-                if pace_match:
-                    try:
-                        pace_data = json.loads(pace_match.group(1))
-                        for item in pace_data:
-                            if isinstance(item, dict):
-                                for key in ["userInfo", "user", "profile"]:
-                                    ui = item.get(key, {})
-                                    if isinstance(ui, dict) and ui.get("nickname"):
-                                        if not result["nickname"]:
-                                            result["nickname"] = ui.get("nickname", "")
-                                        live_status = ui.get("live_status", 0)
-                                        if live_status and int(live_status) != 0:
-                                            result["is_live"] = True
-                                        break
-                    except (json.JSONDecodeError, TypeError):
-                        pass
-
-            # === Approach 4: Generic regex patterns in raw HTML ===
-            if not result["nickname"]:
-                for pattern in (_RE_NICKNAME, _RE_NICK_NAME, _RE_UNIQUE_ID):
-                    nick_match = pattern.search(html)
-                    if nick_match:
-                        result["nickname"] = nick_match.group(1)
-                        logger.debug(f"[HTML检测] 从正则提取昵称: {result['nickname']}")
-                        break
-
-            # === Check for live status indicators in raw HTML ===
-            if not result["is_live"]:
-                live_patterns = (_RE_LIVE_STATUS, _RE_STATUS_2)
-                for pattern in live_patterns:
-                    match = pattern.search(html)
-                    if match:
-                        logger.debug(f"[HTML检测] 页面匹配直播标识: {pattern.pattern}")
-                        result["is_live"] = True
-                        break
-
-                if not result["is_live"]:
-                    for indicator in _LIVE_TEXT_INDICATORS:
-                        if indicator in html:
-                            logger.debug(f"[HTML检测] 发现直播文本标识: {indicator}")
-                            result["is_live"] = True
-                            break
-
-            # === Extract room_id if live ===
-            if result["is_live"] and not result["room_id"]:
-                room_match = _RE_ROOM_ID_REFLOW.search(html)
-                if room_match:
-                    result["room_id"] = room_match.group(1)
-
-            # === Approach 5: Try to extract SEC_USER_ID and other identifiers ===
-            if not result["nickname"]:
-                sec_match = _RE_SEC_UID_IN_HTML.search(html)
-                if sec_match:
-                    logger.debug(f"[HTML检测] 页面中发现 sec_uid: {sec_match.group(1)}")
-
-            # Debug: if nothing was extracted, dump the page for analysis
-            if not result["nickname"] and not result["is_live"]:
-                logger.warning(
-                    "[HTML检测] 未能从页面提取任何有效数据，可能页面结构已变更"
-                )
-                # Log a snippet of the page to help diagnose
-                snippet = compact_log_preview(html)
-                logger.debug(f"[HTML检测] 页面开头: {snippet}")
+            _read_page_user(result, html, sec_uid)
+            if not result["determined"]:
                 self._dump_debug("html_parse_failed", html)
-
-            logger.debug(
-                f"[HTML检测] 结果: is_live={result['is_live']}, "
-                f"nickname={result['nickname']}, "
-                f"room_id={result['room_id']}"
-            )
-
-        except requests.RequestException as e:
-            logger.warning(f"[HTML检测] 请求失败: {e}")
-        except Exception as e:
-            logger.warning(f"[HTML检测] 解析异常: {e}", exc_info=True)
-
+        except requests.RequestException as exc:
+            result["error"] = failure_reason(exc)
+        except (ValueError, TypeError, RecursionError):
+            result["error"] = "profile_page_parse_error"
         return result
 
+    @staticmethod
+    def _empty_result(method: str) -> Dict[str, Any]:
+        return {"is_live": False, "determined": False, "method": method,
+                "room_id": "", "title": "", "nickname": ""}
+
     def check_live_by_iesdouyin_api(self, sec_uid: str) -> Dict[str, Any]:
-        """
-        Method 3: Check via iesdouyin.com API (often less strict than douyin.com).
-
-        Args:
-            sec_uid: User's sec_uid
-
-        Returns:
-            Dict with live status info
-        """
-        result = {
-            "is_live": False,
-            "room_id": "",
-            "title": "",
-            "nickname": "",
-            "method": "iesdouyin_api",
-        }
-
+        """Read the IES profile API without inferring offline from an empty user."""
+        result = self._empty_result("iesdouyin_api")
         try:
-            # iesdouyin.com user share API
-            url = "https://www.iesdouyin.com/web/api/v2/user/info/"
-            params = {
-                "sec_uid": sec_uid,
-            }
-
-            logger.debug(f"[IES API] 请求: sec_uid={sec_uid}")
-
             resp = self.session.get(
-                url,
-                params=params,
-                timeout=15,
+                "https://www.iesdouyin.com/web/api/v2/user/info/",
+                params={"sec_uid": sec_uid}, timeout=15,
                 headers={
                     "Referer": f"https://www.iesdouyin.com/share/user/{sec_uid}",
                     "Accept": "application/json, text/plain, */*",
                 },
             )
-
             if resp.status_code == 200:
-                try:
-                    data = resp.json()
-                    self._dump_debug("ies_api_response", data, is_json=True)
-                    status_code = data.get("status_code", -1)
-
-                    if status_code == 0:
-                        user_info = data.get("user_info", {}) or data.get("user", {})
-                        if isinstance(user_info, dict):
-                            result["nickname"] = user_info.get("nickname", "")
-                            live_status = user_info.get("live_status", 0)
-                            result["is_live"] = bool(live_status and int(live_status) != 0)
-
-                            # Check room data
-                            room = user_info.get("room", {})
-                            if isinstance(room, dict):
-                                result["room_id"] = str(room.get("rid", "") or room.get("room_id", ""))
-                                result["title"] = room.get("title", "")
-                                # Even if live_status=0, a room with status=2 means live
-                                room_status = room.get("status", 0)
-                                if room_status == 2:
-                                    result["is_live"] = True
-                                    logger.debug(
-                                        "[IES API] room.status=2 (直播中)"
-                                    )
-
-                            # Check for alternative live indicators
-                            if not result["is_live"]:
-                                # Some API versions use different fields
-                                for alt_field in ["is_living", "living", "on_live"]:
-                                    alt_val = user_info.get(alt_field)
-                                    if alt_val and (alt_val is True or str(alt_val) in ("1", "true", "True")):
-                                        result["is_live"] = True
-                                        logger.debug(
-                                            f"[IES API] 通过 {alt_field} 字段检测到直播"
-                                        )
-                                        break
-
-                            # DEBUG: log available keys when not live
-                            if not result["is_live"]:
-                                available_keys = list(user_info.keys())
-                                logger.debug(
-                                    f"[IES API] 用户数据字段: {available_keys}"
-                                )
-                                logger.debug(
-                                    f"[IES API] live_status={live_status}, "
-                                    f"has_room={'room' in user_info}"
-                                )
-                                # Log room details if present
-                                if "room" in user_info:
-                                    logger.debug(
-                                        f"[IES API] room 数据: {user_info['room']}"
-                                    )
-
-                            logger.debug(
-                                f"[IES API] nickname={result['nickname']}, "
-                                f"is_live={result['is_live']}, "
-                                f"live_status_raw={live_status}"
-                            )
-                except json.JSONDecodeError:
-                    logger.debug("[IES API] 响应非JSON")
-                    self._dump_debug("ies_api_non_json", resp.text)
-                except Exception as e:
-                    logger.warning(f"[IES API] 响应处理异常: {e}")
-
-        except requests.RequestException as e:
-            logger.warning(f"[IES API] 请求失败: {e}")
-
+                data = resp.json()
+                self._dump_debug("ies_api_response", data, is_json=True)
+                if _api_success(data, require_code=True):
+                    _read_user(result, data.get("user_info") or data.get("user"), sec_uid)
+        except requests.RequestException as exc:
+            result["error"] = failure_reason(exc)
+        except (ValueError, TypeError, RecursionError):
+            result["error"] = "ies_api_parse_error"
         return result
 
     def check_live_by_api(self, sec_uid: str) -> Dict[str, Any]:
-        """
-        Method 2: Check live status via Douyin user profile API.
-        May require a_bogus signature.
-
-        Args:
-            sec_uid: User's sec_uid
-
-        Returns:
-            Dict with live status info
-        """
-        result = {
-            "is_live": False,
-            "room_id": "",
-            "title": "",
-            "nickname": "",
-            "method": "api",
-            "determined": False,
-            "error": "",
-        }
+        """Check the Douyin profile API once, even if the session needs refreshing."""
+        result = self._empty_result("api")
+        result["error"] = ""
 
         try:
             # Build API params
-            base_params = {
+            params = {
                 "sec_user_id": sec_uid,
                 "source": "channel_pc_web",
                 "publish_video_strategy_type": "2",
@@ -1021,109 +829,44 @@ class DouyinClient:
             url = "https://www.douyin.com/aweme/v1/web/user/profile/other/"
             logger.debug(f"[API检测] 请求用户信息 API: sec_uid={sec_uid}")
 
-            data = None
-            for attempt in range(2):
-                params = dict(base_params)
-                params_str = "&".join(f"{k}={v}" for k, v in params.items())
-                bogus = self._generate_a_bogus(params_str)
-                if bogus.get("a_bogus"):
-                    params["a_bogus"] = bogus["a_bogus"]
-                if bogus.get("msToken"):
-                    params["msToken"] = bogus["msToken"]
-                    self.session.cookies.set(
-                        "msToken", bogus["msToken"], domain=".douyin.com"
-                    )
+            params_str = "&".join(f"{k}={v}" for k, v in params.items())
+            bogus = self._generate_a_bogus(params_str)
+            if bogus.get("a_bogus"):
+                params["a_bogus"] = bogus["a_bogus"]
+            if bogus.get("msToken"):
+                params["msToken"] = bogus["msToken"]
+                self.session.cookies.set("msToken", bogus["msToken"], domain=".douyin.com")
 
-                resp = self.session.get(
-                    url,
-                    params=params,
-                    timeout=15,
-                    headers={
-                        "Referer": f"https://www.douyin.com/user/{sec_uid}",
-                        "Accept": "application/json, text/plain, */*",
-                    },
-                )
-                resp.raise_for_status()
-                try:
-                    data = resp.json()
-                    break
-                except (json.JSONDecodeError, ValueError):
-                    response_size = len(resp.text)
-                    logger.warning(
-                        f"[API检测] 响应非JSON "
-                        f"(status={resp.status_code}, size={response_size} bytes)"
-                    )
-                    dump_name = (
-                        "api_non_json_response"
-                        if attempt == 0
-                        else "api_non_json_retry"
-                    )
-                    self._dump_debug(dump_name, resp.text)
-                    preview = compact_log_preview(resp.text, 200)
-                    logger.debug(f"[API检测] 响应预览: {preview}")
-                    if attempt == 0 and self._refresh_auth_session():
-                        continue
-                    result["error"] = (
-                        "profile_api_empty_response"
-                        if response_size == 0
-                        else "profile_api_non_json_response"
-                    )
-                    return result
-
-            if data is None:
-                result["error"] = "profile_api_non_json_response"
-                return result
-            self._dump_debug("api_response", data, is_json=True)
-
-            # Navigate response structure
-            status_code = data.get("status_code", -1)
-            if status_code != 0:
-                error_msg = data.get("status_msg", "Unknown error")
-                logger.warning(f"[API检测] API返回错误: {error_msg}")
+            resp = self.session.get(
+                url, params=params, timeout=15,
+                headers={
+                    "Referer": f"https://www.douyin.com/user/{sec_uid}",
+                    "Accept": "application/json, text/plain, */*",
+                },
+            )
+            resp.raise_for_status()
+            if resp.status_code != 200:
                 result["error"] = "profile_api_status_error"
                 return result
-
-            user_data = data.get("user", {})
-            if not user_data:
-                logger.warning("[API检测] 响应中未找到用户数据")
-                result["error"] = "profile_api_missing_user"
+            try:
+                data = resp.json()
+            except ValueError:
+                result["error"] = ("profile_api_non_json_response" if resp.text
+                                   else "profile_api_empty_response")
+                self._dump_debug("api_non_json_response", resp.text)
+                # Prepare a fresh session without repeating the same source this round.
+                self._refresh_auth_session()
                 return result
 
-            # Extract user info
-            result["determined"] = True
-            result["nickname"] = user_data.get("nickname", "")
-            result["is_live"] = bool(user_data.get("live_status", 0))
-
-            # Extract room info - check nested AND direct fields
-            room_data = (
-                user_data.get("room", {})
-                or user_data.get("live_room", {})
-                or user_data.get("room_data", {})
-                or {}
-            )
-            if isinstance(room_data, dict):
-                result["room_id"] = str(
-                    room_data.get("room_id", "")
-                    or room_data.get("id_str", "")
-                    or room_data.get("rid", "")
-                )
-                result["title"] = room_data.get("title", "")
-
-            web_rid = user_data.get("web_rid") or (
-                room_data.get("web_rid") if isinstance(room_data, dict) else ""
-            )
-            if (user_data.get("sec_uid", sec_uid) == sec_uid and not isinstance(web_rid, bool)
-                    and str(web_rid or "").isdigit() and int(web_rid) > 0):
-                result["web_rid"] = str(web_rid)
-
-            # Also check for room_id directly on the user object (current API format)
-            if not result["room_id"]:
-                direct_room = (
-                    user_data.get("room_id")
-                    or user_data.get("room_id_str")
-                )
-                if direct_room:
-                    result["room_id"] = str(direct_room)
+            self._dump_debug("api_response", data, is_json=True)
+            if not _api_success(data, require_code=True):
+                result["error"] = "profile_api_status_error"
+                return result
+            user_data = data.get("user")
+            if not isinstance(user_data, dict) or not user_data:
+                result["error"] = "profile_api_missing_user"
+                return result
+            _read_user(result, user_data, sec_uid)
 
             # Also check live_commerce info
             live_commerce = user_data.get("live_commerce_info", {}) or user_data.get(
@@ -1150,244 +893,57 @@ class DouyinClient:
         return result
 
     def check_live_by_iesdouyin_share_page(self, sec_uid: str) -> Dict[str, Any]:
-        """
-        Method 3: Check by scraping the iesdouyin.com share page.
-        This page often has different anti-bot behavior than douyin.com.
-
-        Args:
-            sec_uid: User's sec_uid
-
-        Returns:
-            Dict with live status info
-        """
-        result = {
-            "is_live": False,
-            "room_id": "",
-            "title": "",
-            "nickname": "",
-            "method": "ies_share",
-        }
-
+        """Read the IES share page's structured profile, excluding challenge pages."""
+        result = self._empty_result("ies_share")
         try:
-            url = f"https://www.iesdouyin.com/share/user/{sec_uid}"
-            logger.debug(f"[IES分享页] 访问: {url}")
-
             resp = self.session.get(
-                url,
-                timeout=15,
-                allow_redirects=True,
+                f"https://www.iesdouyin.com/share/user/{sec_uid}",
+                timeout=15, allow_redirects=True,
                 headers={
                     "Referer": "https://www.iesdouyin.com/",
                     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
                 },
             )
-            resp.raise_for_status()
             html = resp.text
-
-            logger.debug(f"[IES分享页] 页面大小: {len(html)} bytes")
-
-            # Try to find SSR embedded data
-            # Pattern 1: __INITIAL_STATE__ or similar
-            for pattern in (
-                _RE_INITIAL_STATE_SCRIPT,
-                _RE_INITIAL_STATE_BARE,
-            ):
-                match = pattern.search(html)
-                if match:
-                    try:
-                        data = json.loads(match.group(1))
-                        if isinstance(data, dict):
-                            user_info = data.get("userInfo", {}) or data.get("user", {}) or data
-                            if isinstance(user_info, dict):
-                                if not result["nickname"]:
-                                    result["nickname"] = user_info.get("nickname", "")
-                                live_status = user_info.get("live_status", 0)
-                                status = user_info.get("status", 0)
-                                if (live_status and int(live_status) != 0) or \
-                                   (status and int(status) == 2):
-                                    result["is_live"] = True
-
-                                room = user_info.get("room", {}) or user_info.get("live_room", {})
-                                if isinstance(room, dict):
-                                    result["room_id"] = str(
-                                        room.get("rid", "") or room.get("room_id", "")
-                                    )
-                                    result["title"] = room.get("title", "")
-                                if result["nickname"]:
-                                    break
-                    except (json.JSONDecodeError, TypeError):
-                        continue
-
-            # Pattern 2: Look for embedded JSON data
-            if not result["nickname"]:
-                json_data_match = _RE_WINDOW_DATA.search(html)
-                if not json_data_match:
-                    json_data_match = _RE_NEXT_DATA.search(html)
-                if json_data_match:
-                    try:
-                        data = json.loads(json_data_match.group(1))
-                        self._dump_debug("ies_next_data", data, is_json=True)
-                        # Walk the Next.js data structure
-                        if isinstance(data, dict):
-                            props = data.get("props", {})
-                            page_props = props.get("pageProps", {}) or props.get("page_props", {})
-                            user_data = page_props.get("userInfo", {}) or page_props.get("user", {})
-                            if isinstance(user_data, dict) and user_data.get("nickname"):
-                                result["nickname"] = user_data.get("nickname", "")
-                                if user_data.get("live_status", 0):
-                                    result["is_live"] = True
-                    except (json.JSONDecodeError, TypeError):
-                        pass
-
-            # Pattern 3: Generic data in <script> tags
-            if not result["nickname"]:
-                script_matches = _RE_SCRIPT_TAGS.findall(html)
-                for script in script_matches:
-                    if 'nickname' in script and 'live_status' in script:
-                        try:
-                            nick_match = _RE_NICKNAME.search(script)
-                            live_match = _RE_LIVE_STATUS.search(script)
-                            if nick_match:
-                                result["nickname"] = nick_match.group(1)
-                            if live_match and int(live_match.group(1)) != 0:
-                                result["is_live"] = True
-                            break
-                        except Exception:
-                            continue
-
-            # Pattern 4: Direct regex for live indicators
-            if not result["is_live"]:
-                for indicator in _LIVE_TEXT_INDICATORS:
-                    if indicator in html:
-                        result["is_live"] = True
-                        break
-
-            # Debug dump if nothing found
-            if not result["nickname"] and not result["is_live"]:
-                logger.warning("[IES分享页] 未能提取数据")
+            if resp.status_code != 200 or not _page_is_trusted(html, resp.url, sec_uid):
+                result["error"] = "ies_share_untrusted"
+                return result
+            _read_page_user(result, html, sec_uid)
+            if not result["determined"]:
                 self._dump_debug("ies_share_parse_failed", html)
-
-            logger.debug(
-                f"[IES分享页] 结果: is_live={result['is_live']}, "
-                f"nickname={result['nickname']}"
-            )
-
-        except requests.RequestException as e:
-            logger.warning(f"[IES分享页] 请求失败: {e}")
-        except Exception as e:
-            logger.warning(f"[IES分享页] 异常: {e}")
-
+        except requests.RequestException as exc:
+            result["error"] = failure_reason(exc)
+        except (ValueError, TypeError, RecursionError):
+            result["error"] = "ies_share_parse_error"
         return result
 
     def check_live_by_webcast_api(self, sec_uid: str) -> Dict[str, Any]:
-        """
-        Method 5: Check live status via Douyin webcast/live API.
-        Uses the live streaming platform API which may be separate from
-        the main user profile API.
-
-        Args:
-            sec_uid: User's sec_uid
-
-        Returns:
-            Dict with live status info
-        """
-        result = {
-            "is_live": False,
-            "room_id": "",
-            "title": "",
-            "nickname": "",
-            "method": "webcast_api",
-        }
-
+        """Read Webcast user information once, without an unscoped room lookup."""
+        result = self._empty_result("webcast_api")
         try:
-            # Try the webcast user/info API
-            webcast_url = "https://live.douyin.com/webcast/user/info/"
-            params = {
-                "sec_user_id": sec_uid,
-                "version_code": "170400",
-                "webcast_sdk_version": "2.0.0",
-                "device_platform": "web",
-            }
-
-            logger.debug(f"[Webcast API] 请求: sec_uid={sec_uid}")
-
             resp = self.session.get(
-                webcast_url,
-                params=params,
+                "https://live.douyin.com/webcast/user/info/",
+                params={
+                    "sec_user_id": sec_uid,
+                    "version_code": "170400",
+                    "webcast_sdk_version": "2.0.0",
+                    "device_platform": "web",
+                },
                 timeout=15,
                 headers={
                     "Referer": "https://live.douyin.com/",
                     "Accept": "application/json, text/plain, */*",
                 },
             )
-
             if resp.status_code == 200:
-                try:
-                    data = resp.json()
-                    self._dump_debug("webcast_api_response", data, is_json=True)
-
-                    if isinstance(data, dict):
-                        user_info = data.get("data", {}) or data.get("user", {})
-                        if isinstance(user_info, dict):
-                            result["nickname"] = user_info.get("nickname", "")
-                            live_status = int(user_info.get("live_status", 0) or 0)
-                            status = int(user_info.get("status", 0) or 0)
-                            result["is_live"] = live_status != 0 or status == 2
-
-                            room = user_info.get("room", {}) or user_info.get("live_room", {})
-                            if isinstance(room, dict):
-                                result["room_id"] = str(
-                                    room.get("room_id", "")
-                                    or room.get("id_str", "")
-                                )
-                                result["title"] = room.get("title", "")
-
-                except json.JSONDecodeError:
-                    logger.debug("[Webcast API] 响应非JSON")
-                except Exception as e:
-                    logger.warning(f"[Webcast API] 解析失败: {e}")
-
-            # Also try the room/check_alive endpoint if we have a room_id
-            if not result["is_live"] and not result["room_id"]:
-                # Try an alternative endpoint to find the user's room
-                alt_url = "https://live.douyin.com/webcast/room/check_alive/"
-                alt_params = {
-                    "room_ids": "",
-                    "sec_user_id": sec_uid,
-                }
-                try:
-                    alt_resp = self.session.get(
-                        alt_url,
-                        params=alt_params,
-                        timeout=10,
-                        headers={
-                            "Referer": "https://live.douyin.com/",
-                            "Accept": "application/json",
-                        },
-                    )
-                    if alt_resp.status_code == 200:
-                        alt_data = alt_resp.json()
-                        self._dump_debug(
-                            "webcast_check_alive", alt_data, is_json=True
-                        )
-                        if isinstance(alt_data, dict):
-                            rooms = alt_data.get("data", {}) or alt_data
-                            if isinstance(rooms, dict) and rooms:
-                                result["room_id"] = str(list(rooms.keys())[0])
-                                result["is_live"] = True
-                except Exception:
-                    pass
-
-            logger.debug(
-                f"[Webcast API] 结果: is_live={result['is_live']}, "
-                f"nickname={result['nickname']}"
-            )
-
-        except requests.RequestException as e:
-            logger.warning(f"[Webcast API] 请求失败: {e}")
-        except Exception as e:
-            logger.warning(f"[Webcast API] 异常: {e}")
-
+                data = resp.json()
+                self._dump_debug("webcast_api_response", data, is_json=True)
+                if _api_success(data):
+                    _read_user(result, data.get("data") or data.get("user"), sec_uid, webcast=True)
+        except requests.RequestException as exc:
+            result["error"] = failure_reason(exc)
+        except (ValueError, TypeError, RecursionError):
+            result["error"] = "webcast_api_parse_error"
         return result
 
     def check_live_by_room_page(
@@ -1396,7 +952,7 @@ class DouyinClient:
         """Check only the requested web room's structured state and internal ID."""
         result = {"is_live": False, "room_id": "", "web_rid": web_rid,
                   "title": "", "nickname": "", "method": "room_page", "determined": False}
-        if not str(web_rid).isdigit() or int(web_rid) <= 0:
+        if not _room_number(web_rid):
             return result
         try:
             html = self._get_live_room_page(f"https://live.douyin.com/{web_rid}")
@@ -1415,41 +971,27 @@ class DouyinClient:
                 return result
             if isinstance(anchor, dict):
                 result["nickname"] = str(anchor.get("nickname") or "")
-            result["room_id"] = str(room.get("id_str") or room.get("id") or info.get("roomId") or "")
+            result["room_id"] = _room_number(room.get("id_str") or room.get("id") or info.get("roomId"))
             result["title"] = str(room.get("title") or "")
-            status = room.get("status")
-            if isinstance(status, int) and not isinstance(status, bool) and status in {2, 3, 4}:
-                result["is_live"] = status == 2
-                result["determined"] = True
+            state = _room_state(room.get("status"))
+            result["determined"] = state is not None
+            result["is_live"] = state is True
         except (requests.RequestException, ProfileAccessError) as exc:
             result["error"] = str(exc) if isinstance(exc, ProfileAccessError) else failure_reason(exc)
             result["error_kind"] = getattr(exc, "error_kind", "network")
             if getattr(exc, "cooldown", 0):
                 result["cooldown"] = exc.cooldown
             logger.warning("[直播间检测] 请求暂时失败 (%s)", type(exc).__name__)
+        except (ValueError, RecursionError):
+            # A rejected redirect invalidates this optional source, not the
+            # original profile. The explicit URL resolver still rejects it.
+            result["error"] = "room_page_untrusted"
+            result["error_kind"] = "parse"
         return result
 
     def check_live_by_webcast_info_by_user(self, sec_uid: str) -> Dict[str, Any]:
-        """
-        Method 6: Check live status via webcast room/info_by_user endpoint.
-
-        This endpoint maps sec_user_id to room info and is more reliable
-        than the generic webcast user/info endpoint.
-
-        Args:
-            sec_uid: User's sec_uid
-
-        Returns:
-            Dict with live status info
-        """
-        result = {
-            "is_live": False,
-            "room_id": "",
-            "title": "",
-            "nickname": "",
-            "method": "webcast_info_by_user",
-            "determined": False,
-        }
+        """Check the requested user's Webcast room, requiring an explicit room status."""
+        result = self._empty_result("webcast_info_by_user")
 
         try:
             url = "https://live.douyin.com/webcast/room/info_by_user/"
@@ -1480,77 +1022,44 @@ class DouyinClient:
                 },
             )
 
-            if resp.status_code == 200:
-                try:
-                    data = resp.json()
-                    self._dump_debug("webcast_info_by_user", data, is_json=True)
-
-                    if isinstance(data, dict):
-                        recognized = "data" in data or any(
-                            key in data
-                            for key in ("room", "room_id", "id_str", "status")
-                        )
-                        result["determined"] = recognized
-                        room_data = data.get("data", {}) or data
-                        if isinstance(room_data, dict):
-                            # Get room info
-                            room_info = room_data.get("room", {}) or room_data
-                            if isinstance(room_info, dict):
-                                result["room_id"] = str(
-                                    room_info.get("room_id", "")
-                                    or room_info.get("id_str", "")
-                                )
-                                result["title"] = room_info.get("title", "")
-                                status = room_info.get("status", 0)
-                                if status == 2:
-                                    result["is_live"] = True
-
-                            # Also check top-level data for room_id
-                            if not result["room_id"]:
-                                result["room_id"] = str(
-                                    room_data.get("room_id", "")
-                                    or room_data.get("id_str", "")
-                                )
-                            if not result["is_live"]:
-                                status = room_data.get("status", 0)
-                                if status == 2:
-                                    result["is_live"] = True
-
-                            # Try nickname from owner info
-                            owner = room_data.get("owner", {}) or room_data.get("user", {})
-                            if isinstance(owner, dict):
-                                result["nickname"] = owner.get("nickname", "")
-
-                except json.JSONDecodeError:
-                    logger.debug("[Webcast info_by_user] 响应非JSON")
-                    self._dump_debug("webcast_info_by_user_raw", resp.text)
-                except Exception as e:
-                    logger.warning(f"[Webcast info_by_user] 解析失败: {e}")
-
-            elif resp.status_code == 404:
-                logger.debug("[Webcast info_by_user] 用户未开播或无直播间")
-                result["determined"] = True
-            else:
-                logger.debug(
-                    f"[Webcast info_by_user] HTTP {resp.status_code}"
-                )
-
-            logger.debug(
-                f"[Webcast info_by_user] 结果: is_live={result['is_live']}, "
-                f"room_id={result['room_id']}"
+            if resp.status_code != 200:
+                return result
+            data = resp.json()
+            self._dump_debug("webcast_info_by_user", data, is_json=True)
+            if not _api_success(data):
+                return result
+            body = data.get("data", data)
+            if not isinstance(body, dict):
+                return result
+            room = body.get("room", body)
+            if not isinstance(room, dict):
+                return result
+            for identity in (body, room, body.get("owner"), body.get("user"),
+                             room.get("owner"), room.get("anchor")):
+                if isinstance(identity, dict) and identity.get("sec_uid", sec_uid) != sec_uid:
+                    return result
+            owner = room.get("owner") or body.get("owner") or body.get("user")
+            if isinstance(owner, dict):
+                result["nickname"] = str(owner.get("nickname") or "")
+            result["room_id"] = _room_number(
+                room.get("room_id") or room.get("id_str") or body.get("room_id") or body.get("id_str")
             )
-
-        except requests.RequestException as e:
-            result["error"] = failure_reason(e)
-            logger.warning(f"[Webcast info_by_user] 请求失败: {e}")
-        except Exception as e:
-            logger.warning(f"[Webcast info_by_user] 异常: {e}")
-
+            web_rid = _room_number(room.get("web_rid") or body.get("web_rid"))
+            if web_rid:
+                result["web_rid"] = web_rid
+            result["title"] = str(room.get("title") or "")
+            state = _room_state(room.get("status", body.get("status")))
+            result["determined"] = state is not None
+            result["is_live"] = state is True
+        except requests.RequestException as exc:
+            result["error"] = failure_reason(exc)
+        except (ValueError, TypeError, RecursionError):
+            result["error"] = "info_by_user_parse_error"
         return result
 
     def check_live_by_profile_live_link(self, sec_uid: str) -> Dict[str, Any]:
         """
-        Method 7: Extract live room link from user's profile page HTML.
+        Legacy link extraction helper. This does not cast a separate vote.
 
         When a user is live, their douyin.com profile page contains an
         embedded link to their live room. This method scans for that link.
@@ -1678,33 +1187,7 @@ class DouyinClient:
     def check_live(
         self, target_url: Optional[str] = None, sec_uid: Optional[str] = None
     ) -> Dict[str, Any]:
-        """
-        Main entry point: check if a user is live.
-        Tries multiple detection methods with fallback.
-
-        Detection order:
-          1. Douyin API (douyin.com/aweme/v1/web/user/profile/other/) — most reliable
-          2. Webcast info_by_user (live.douyin.com/webcast/room/info_by_user/)
-          3. Profile live link extraction (douyin.com user page)
-          4. HTML page parsing (douyin.com user profile)
-          5. IES API v2 (iesdouyin.com/web/api/v2/user/info/)
-          6. Webcast API (live.douyin.com/webcast/user/info/)
-          7. IES share page scraping (iesdouyin.com/share/user/)
-          8. Live room page directly (if room_id known)
-
-        Args:
-            target_url: Douyin user short link or profile URL
-            sec_uid: User's sec_uid (alternative to target_url)
-
-        Returns:
-            Dict with keys:
-                is_live: bool
-                room_id: str
-                title: str
-                nickname: str
-                method: str (which detection method succeeded)
-                timestamp: float
-        """
+        """Check both primary sources, then vote on seven sources when needed."""
         # Reset per-call state to prevent stale data leaking between
         # calls for different users.
         self._cached_room_id = ""
@@ -1747,164 +1230,85 @@ class DouyinClient:
 
         logger.info(f"开始检测直播状态 (sec_uid={sec_uid[:20]}...)")
 
-        # If the short link resolved to a webcast.amemv.com URL, this is a
-        # LIVE STREAM SHARE LINK. However, Douyin may generate this URL for
-        # recently ended streams as well, so we must verify with the IES API.
-        if self._cached_room_id:
-            logger.info(f"直播分享链接检测: room_id={self._cached_room_id}")
-            # Query IES API for actual live status (not just nickname)
-            nickname = ""
-            ies_is_live = None  # None = API failed to determine
-            try:
-                ies_info = self.check_live_by_iesdouyin_api(sec_uid)
-                nickname = ies_info.get("nickname", "")
-                ies_is_live = ies_info.get("is_live", False)
-                logger.debug(
-                    f"IES API返回: is_live={ies_is_live}, nickname={nickname}"
-                )
-            except requests.RequestException as e:
-                logger.warning(f"IES API 验证请求失败: {e}")
-
-            # If IES API has a decisive answer, trust it.
-            # A non-empty nickname means the API call succeeded (vs. network error).
-            # Fall back to True only when the API couldn't be reached at all.
-            if nickname and not ies_is_live:
-                is_live = False
-                logger.debug("IES API确认未开播，覆盖webcast URL的直播假设")
-            elif nickname and ies_is_live:
-                is_live = True
-            else:
-                logger.warning("IES API 不可用，直播分享链接状态无法确认")
-                return {
-                    "is_live": False,
-                    "indeterminate": True,
-                    "room_id": self._cached_room_id,
-                    "title": "",
-                    "nickname": "",
-                    "method": "link_unverified",
-                    "methods_tried": ["link_direct", "ies_api"],
-                    "timestamp": time.time(),
-                    "error": "直播分享链接无法明确验证",
-                }
-
-            result = {
-                "is_live": is_live,
-                "room_id": self._cached_room_id,
-                "title": "",
-                "nickname": nickname,
-                "method": "link_direct",
-                "methods_tried": ["link_direct"],
-                "timestamp": time.time(),
-            }
-            logger.debug(
-                f"检测结果(LINK): is_live={is_live}, nickname={nickname}, "
-                f"room_id={self._cached_room_id}"
-            )
-            return result
-
-        best_result: Dict[str, Any] = {
-            "is_live": False,
-            "room_id": "",
-            "title": "",
-            "nickname": "",
-            "method": "combined",
-        }
-        methods_tried: list[str] = []
-
+        # A share link can refer to a stream that already ended. Its ID is
+        # metadata only and never substitutes for a status check.
         primary = self._evidence(self.check_live_by_api(sec_uid))
-        methods_tried.append(primary.method)
-        self._merge_best_result(best_result, primary.result)
-        if primary.decision is LiveDecision.LIVE:
-            return self._finish_result(primary.result, methods_tried)
-
-        secondary = self._evidence(
-            self.check_live_by_webcast_info_by_user(sec_uid)
-        )
-        methods_tried.append(secondary.method)
-        self._merge_best_result(best_result, secondary.result)
-        if secondary.decision is LiveDecision.LIVE:
-            return self._finish_result(secondary.result, methods_tried)
-
-        dual_offline = (
-            primary.decision is LiveDecision.OFFLINE
-            and secondary.decision is LiveDecision.OFFLINE
-        )
+        secondary = self._evidence(self.check_live_by_webcast_info_by_user(sec_uid))
+        evidence = [primary, secondary]
+        methods = [primary.method, secondary.method]
         now = self._monotonic()
-        if dual_offline:
+        if all(item.decision is not LiveDecision.UNKNOWN for item in evidence):
+            for item in evidence:
+                if item.decision is LiveDecision.LIVE:
+                    self._dual_offline_rounds = 0
+                    return self._finish_result(item.result, methods)
             self._dual_offline_rounds += 1
-            full_due = (
-                self._dual_offline_rounds >= _FULL_CHECK_EVERY_OFFLINE_ROUNDS
-                or now - self._last_full_check_at >= _FULL_CHECK_INTERVAL_SECONDS
-            )
-            if not full_due:
-                best_result["method"] = "dual_source"
-                best_result["determined"] = True
-                return self._finish_result(best_result, methods_tried)
-            self._dual_offline_rounds = 0
-        else:
-            self._dual_offline_rounds = 0
+            if (self._dual_offline_rounds < _FULL_CHECK_EVERY_OFFLINE_ROUNDS
+                    and now - self._last_full_check_at < _FULL_CHECK_INTERVAL_SECONDS):
+                best = self._empty_result("dual_source")
+                for item in evidence:
+                    self._merge_best_result(best, item.result)
+                best["determined"] = True
+                return self._finish_result(best, methods)
 
-        full_started = self._monotonic()
-        self._last_full_check_at = full_started
-        strategies = (
+        self._dual_offline_rounds = 0
+        self._last_full_check_at = now
+        # Each request has its own timeout. A slow source or a live vote must
+        # not change the number of votes available to the full check.
+        for name, strategy in (
             ("html", self.check_live_by_html),
             ("ies_api", self.check_live_by_iesdouyin_api),
             ("webcast_api", self.check_live_by_webcast_api),
             ("ies_share", self.check_live_by_iesdouyin_share_page),
-        )
-        budget_exhausted = False
-        for strategy_name, strategy in strategies:
-            if self._monotonic() - full_started >= _FULL_CHECK_BUDGET_SECONDS:
-                budget_exhausted = True
-                break
-            result = strategy(sec_uid)
-            methods_tried.append(strategy_name)
-            self._merge_best_result(best_result, result)
-            if result.get("is_live") is True:
-                return self._finish_result(result, methods_tried)
-
-        web_rid = best_result.get("web_rid")
-        room_error = ""
-        if (
-            not budget_exhausted
-            and web_rid
-            and str(web_rid) != "0"
-            and self._monotonic() - full_started < _FULL_CHECK_BUDGET_SECONDS
         ):
-            room_result = self.check_live_by_room_page(str(web_rid), expected_sec_uid=sec_uid)
-            methods_tried.append("room_page")
-            self._merge_best_result(best_result, room_result)
-            if room_result.get("is_live") is True:
-                return self._finish_result(room_result, methods_tried)
-            room_error = str(room_result.get("error") or "")
-            for key in ("error_kind", "cooldown"):
-                if key in room_result:
-                    best_result[key] = room_result[key]
+            evidence.append(self._evidence(strategy(sec_uid)))
+            methods.append(name)
 
-        if dual_offline:
-            best_result["method"] = "full_check"
-            best_result["determined"] = True
-        else:
-            best_result["indeterminate"] = True
-            best_result["error"] = (
-                "full_check_budget_exhausted"
-                if budget_exhausted
-                else room_error or primary.reason or secondary.reason or "status_conflict"
+        best = self._empty_result("full_check")
+        for item in evidence:
+            self._merge_best_result(best, item.result)
+        if not best["room_id"]:
+            best["room_id"] = self._cached_room_id
+        # Never put an internal session ID in a live.douyin.com URL.
+        web_rid = _room_number(best.get("web_rid"))
+        if not web_rid and sec_uid == self._resolved_web_room[0]:
+            web_rid = self._resolved_web_room[1]
+        room = self._empty_result("room_page")
+        if _room_number(best["room_id"]) and web_rid:
+            room = self.check_live_by_room_page(web_rid, expected_sec_uid=sec_uid)
+            self._merge_best_result(best, room)
+        evidence.append(self._evidence(room))
+        methods.append("room_page")
+        for key in ("error_kind", "cooldown"):
+            if key in room:
+                best[key] = room[key]
+
+        live = [item for item in evidence if item.decision is LiveDecision.LIVE]
+        offline = sum(item.decision is LiveDecision.OFFLINE for item in evidence)
+        unknown = len(evidence) - len(live) - offline
+        logger.debug("抖音完整巡检：开播 %d，未开播 %d，未知 %d", len(live), offline, unknown)
+        if unknown >= 5:
+            best["indeterminate"] = True
+            best["error"] = room.get("error") or next(
+                (item.reason for item in evidence if item.reason), "status_unknown"
             )
-        return self._finish_result(best_result, methods_tried)
+        else:
+            best["determined"] = True
+            best["is_live"] = len(live) >= offline
+            if best["is_live"]:
+                # Prefer current live metadata over stale/offline session IDs.
+                for key in ("room_id", "title", "nickname", "web_rid"):
+                    value = next((item.result[key] for item in live if item.result.get(key)), None)
+                    if value:
+                        best[key] = value
+        return self._finish_result(best, methods)
 
     @staticmethod
     def _merge_best_result(best: Dict[str, Any], new: Dict[str, Any]) -> None:
         """Merge the best fields from a new result into the accumulator."""
-        if new.get("nickname") and not best.get("nickname"):
-            best["nickname"] = new["nickname"]
-        if new.get("room_id") and not best.get("room_id"):
-            best["room_id"] = new["room_id"]
-        if new.get("web_rid") and not best.get("web_rid"):
-            best["web_rid"] = new["web_rid"]
-        if new.get("title") and not best.get("title"):
-            best["title"] = new["title"]
-        # is_live is NOT merged — the caller checks and returns early if found
+        for key in ("nickname", "room_id", "web_rid", "title"):
+            if new.get(key) and not best.get(key):
+                best[key] = new[key]
 
     def get_user_info(self, sec_uid: str) -> Dict[str, Any]:
         """

@@ -86,7 +86,7 @@ def test_worker_prepare_propagates_network_error():
     worker.close()
 
 
-def test_retry_delays_and_five_minute_deadline_before_next_attempt(clock):
+def test_retry_delays_and_fifteen_minute_deadline_before_next_attempt(clock):
     notifier = AlertNotifier()
     service = MonitorService([streamer("one")], FakeWorker, service_notifier=notifier)
     delays = []
@@ -98,14 +98,14 @@ def test_retry_delays_and_five_minute_deadline_before_next_attempt(clock):
     assert service.snapshot()[0]["status"] == "retrying"
     assert service.snapshot()[0]["suspended"] is False
     assert service._has_runnable_workers()
-    service._next_due["one"] = 500
-    clock[0] = 399
+    service._next_due["one"] = 1100
+    clock[0] = 999
     assert service._seconds_until_next_due() == 1
     flush_alerts(service)
     assert notifier.events == []
-    clock[0] = 400
+    clock[0] = 1000
     flush_alerts(service)
-    assert notifier.events == [("error", "未命名主播", "DNS 域名解析失败", 300)]
+    assert notifier.events == [("error", "未命名主播", "DNS 域名解析失败", 900)]
     flush_alerts(service)
     assert len(notifier.events) == 1
 
@@ -118,7 +118,7 @@ def test_fault_recovery_and_new_fault_never_replay_alert(clock, success, unknown
     service._record_error("one", LiveStatusUnknownError("网络连接失败"))
     clock[0] += 200
     service._record_error("one", LiveStatusUnknownError("其他错误"))
-    clock[0] += 100
+    clock[0] += 700
     flush_alerts(service)
     flush_alerts(service)
     assert len(notifier.events) == 1
@@ -127,9 +127,9 @@ def test_fault_recovery_and_new_fault_never_replay_alert(clock, success, unknown
     service._record_success("one", {"is_live": False})
     flush_alerts(service)
     assert [item[0] for item in notifier.events] == ["error", "recovery"]
-    assert notifier.events[-1][-1] == 330
+    assert notifier.events[-1][-1] == 930
     service._record_error("one", LiveStatusUnknownError("unknown"))
-    clock[0] += 300
+    clock[0] += 900
     flush_alerts(service)
     assert [item[0] for item in notifier.events] == ["error", "recovery", "error"]
     assert service.snapshot()[0]["notification_status"]
@@ -139,7 +139,7 @@ def test_recovery_requires_confirmed_status_not_only_profile_resolution(clock):
     notifier = AlertNotifier()
     service = MonitorService([streamer("one")], FakeWorker, service_notifier=notifier)
     service._collect_preparation("one", failed_future(requests.Timeout("private URL")))
-    clock[0] += 300
+    clock[0] += 900
     flush_alerts(service)
     future = Future()
     worker = FakeWorker(streamer("one"))
@@ -156,9 +156,9 @@ def test_transient_fault_under_threshold_and_successful_fallback_are_silent(cloc
     notifier = AlertNotifier()
     service = MonitorService([streamer("one")], FakeWorker, service_notifier=notifier)
     service._record_error("one", requests.ConnectionError("secret"))
-    clock[0] += 299
+    clock[0] += 899
     service._record_success("one", {"is_live": False, "method": "full_check"})
-    clock[0] += 300
+    clock[0] += 900
     flush_alerts(service)
     assert not notifier.events
 
@@ -179,7 +179,7 @@ def test_fault_then_suspension_sends_one_additional_event(clock):
     notifier = AlertNotifier()
     service = MonitorService([streamer("one")], FakeWorker, service_notifier=notifier)
     service._record_error("one", LiveStatusUnknownError("unknown"))
-    clock[0] += 300
+    clock[0] += 900
     flush_alerts(service)
     for _ in range(11):
         service._record_error("one", RuntimeError("error"))
@@ -196,7 +196,7 @@ def test_duplicate_after_retry_is_closed_without_fault_alert(clock):
     future = Future()
     future.set_result((worker, WorkerPreparation("same")))
     service._collect_preparation("two", future)
-    clock[0] += 400
+    clock[0] += 1000
     flush_alerts(service)
     assert worker.closed
     assert service.snapshot()[1]["suspended"]
@@ -292,7 +292,7 @@ def test_pending_alerts_remain_bounded(clock):
     service = MonitorService([streamer("one")], FakeWorker)
     for _ in range(100):
         service._start_fault("one", "网络连接失败")
-        clock[0] += 300
+        clock[0] += 900
         service._check_fault_notifications()
         service._record_success("one", {"is_live": False})
     assert len(service._pending_alerts) <= 3
@@ -302,7 +302,7 @@ def test_stopping_streamer_cancels_alert_queued_behind_other_notification(clock)
     notifier = AlertNotifier()
     service = MonitorService([streamer("one")], FakeWorker, service_notifier=notifier)
     service._start_fault("one", "DNS 域名解析失败")
-    clock[0] += 300
+    clock[0] += 900
     release = threading.Event()
     with ThreadPoolExecutor(max_workers=1) as executor:
         executor.submit(release.wait, 3)
@@ -443,22 +443,32 @@ def test_platform_preparation_failure_retries_instead_of_suspending(clock, kind)
         assert service._platform_cooldown == {"huya": 220}
 
 
-def test_platform_fault_and_recovery_notifications_keep_watch_link(clock):
-    entry = platform_streamer("one", "huya")
+@pytest.mark.parametrize("platform", ["douyin", "bilibili", "huya", "douyu", "kuaishou"])
+def test_platform_fault_deadline_and_recovery_keep_watch_link(clock, platform):
+    entry = platform_streamer("one", platform)
+    url = entry["url"]
     notifier = AlertNotifier()
     service = MonitorService([entry], PlatformWorker, service_notifier=notifier)
     service.prepare_all()
-    service._record_success("one", {"is_live": True, "live_url": "https://www.huya.com/123"})
+    service._record_success("one", {"is_live": True, "live_url": url})
     service._record_success("one", {"is_live": None, "indeterminate": True, "error_kind": "restricted"})
-    clock[0] += 300
+    clock[0] += 899
     flush_alerts(service)
+    assert not notifier.events
+    clock[0] += 1
+    flush_alerts(service)
+    assert notifier.events[0][-1] == 900
     service._record_success("one", {"is_live": None, "indeterminate": True})
+    clock[0] += 900
     flush_alerts(service)
     assert [item[0] for item in notifier.events] == ["error"]
-    service._record_success("one", {"is_live": False, "live_url": "https://www.huya.com/123"})
+    service._record_success("one", {"is_live": False, "live_url": url})
+    assert "one" not in service._faults
+    assert service._runtime["one"]["consecutive_unknowns"] == 0
+    service._record_success("one", {"is_live": False, "live_url": url})
     flush_alerts(service)
     assert [item[0] for item in notifier.events] == ["error", "recovery"]
-    assert notifier.metadata == [("huya", "https://www.huya.com/123")] * 2
+    assert notifier.metadata == [(platform, url)] * 2
     service.close()
 
 
