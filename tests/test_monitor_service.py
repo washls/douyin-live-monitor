@@ -107,6 +107,25 @@ def test_unknown_backoff_sequence_and_success_reset():
     assert service.snapshot()[0]["consecutive_unknowns"] == 0
 
 
+@pytest.mark.parametrize("platform,kind,first", [
+    ("douyin", "network", 10), ("douyin", "empty_response", 10),
+    ("douyin", "restricted", 60), ("douyin", "parse", 60), ("douyu", "network", 60),
+])
+def test_fast_retry_is_only_for_transient_douyin_failures(platform, kind, first):
+    entry = {**streamer("one"), "platform": platform}
+    service = MonitorService([entry], worker_factory=FakeWorker, check_interval=10)
+    try:
+        assert service.snapshot()[0]["platform"] == platform
+        exc = LiveStatusUnknownError("unknown")
+        exc.error_kind = kind
+        expected = [10, 30, 60, 120, 240, 300, 300] if first == 10 else [60, 120, 240, 300]
+        assert [service._record_error("one", exc) for _ in expected] == expected
+        service._record_success("one", {"is_live": False, "method": "api"})
+        assert service._record_error("one", exc) == first
+    finally:
+        service.close()
+
+
 def test_unknown_backoff_never_polls_faster_than_long_normal_interval():
     service = MonitorService(
         [streamer("one")],

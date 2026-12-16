@@ -63,6 +63,24 @@ def test_assembly_normalizes_config_and_disables_console_listener_by_default():
     assert service.enable_console_stop is False
 
 
+def test_workers_share_room_cache_next_to_config(tmp_path):
+    service = create_monitor_service(config(), [], config_path=tmp_path / "custom.json")
+    first, second = [
+        service.worker_factory({"id": name, "url": "https://www.douyin.com/user/" + name})
+        for name in ("one", "two")
+    ]
+    try:
+        cache = first.client.client.room_cache
+        cache.remember("one", "101")
+        assert second.client.client.room_cache is cache
+        assert (tmp_path / ".douyin_room_cache.json").exists()
+        assert not (tmp_path / "custom.json").exists()
+    finally:
+        first.close()
+        second.close()
+        service.close()
+
+
 def test_public_event_and_snapshot_are_typed_and_immutable():
     event = MonitorEvent.create("prepared", "one", nickname="主播")
     assert event.type is MonitorEventType.PREPARED

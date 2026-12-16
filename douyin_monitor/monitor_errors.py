@@ -26,6 +26,13 @@ def transient_network_error(exc: Exception) -> bool:
     return isinstance(exc, (requests.ConnectionError, requests.Timeout, socket.gaierror))
 
 
+def retry_delay(platform: str, kind: str, failures: int, interval: float) -> float:
+    steps = (60, 120, 240, 300)
+    if platform == "douyin" and kind in ("network", "empty_response"):
+        steps = (10, 30, 60, 120, 240, 300)
+    return max(interval, steps[min(max(0, failures - 1), len(steps) - 1)])
+
+
 def failure_reason(exc: Exception) -> str:
     """Never expose request URLs, identifiers or credentials in alerts."""
     if isinstance(exc, ProfileLinkError):

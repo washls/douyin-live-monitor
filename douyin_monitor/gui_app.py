@@ -2210,6 +2210,7 @@ class MonitorGui:
             self.service = create_monitor_service(
                 self.config,
                 active_entries,
+                config_path=self.config_path,
                 debug=self.debug,
                 on_event=self.event_queue.put,
             )

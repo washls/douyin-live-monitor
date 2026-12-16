@@ -184,11 +184,10 @@ class DouyinAdapter:
         sec_uid = self.client.extract_sec_uid(final_url)
         if not sec_uid:
             raise ProfileLinkError("无法从抖音链接解析主播账号，请使用主播主页或分享链接")
-        info = self.client.get_user_info(sec_uid)
         if self._web_room[0] != sec_uid:
             self._web_room = (sec_uid, "")
         return {"platform": self.platform, "target_id": sec_uid,
-                "nickname": info.get("nickname", ""), "url": final_url}
+                "nickname": "", "url": final_url}
 
     @staticmethod
     def _profile_sec_uid(url: str) -> str:

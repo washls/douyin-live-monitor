@@ -149,13 +149,13 @@ def test_worker_prepare_propagates_network_error():
 
 def test_retry_delays_and_fifteen_minute_deadline_before_next_attempt(clock):
     notifier = AlertNotifier()
-    service = MonitorService([streamer("one")], FakeWorker, service_notifier=notifier)
+    service = MonitorService([streamer("one")], FakeWorker, check_interval=10, service_notifier=notifier)
     delays = []
     for elapsed in (0, 10, 40, 100):
         clock[0] = 100 + elapsed
         delay = service._collect_preparation("one", failed_future(ProfileDNSError("secret")))
         delays.append(delay)
-    assert delays == [10, 30, 60, 300]
+    assert delays == [10, 30, 60, 120]
     assert service.snapshot()[0]["status"] == "retrying"
     assert service.snapshot()[0]["suspended"] is False
     assert service._has_runnable_workers()

@@ -28,7 +28,7 @@ from douyin_monitor.monitor_service import (
     MonitorService,
 )
 from douyin_monitor.monitor_types import StreamerStatus, WorkerPreparation
-from douyin_monitor.monitor_errors import ProfileLinkError
+from douyin_monitor.monitor_errors import ProfileLinkError, retry_delay
 from douyin_monitor.notifier import MultiChannelNotifier, ServerChanNotifier
 from douyin_monitor.push_config import CHANNEL_TYPES, has_push_targets, normalize_push_config
 from douyin_monitor.serverchan import input_config, needs_legacy_uid
@@ -58,7 +58,7 @@ def _get_runtime_dir() -> Path:
 
 
 # ===== Constants =====
-APP_VERSION = "1.9.2"
+APP_VERSION = "1.9.3"
 BASE_DIR = _get_runtime_dir()
 DEFAULT_CONFIG = BASE_DIR / "config.json"
 LOG_FILE = BASE_DIR / "monitor.log"
@@ -624,13 +624,6 @@ class DouyinLiveMonitor:
 
             if sec_uid:
                 logger.debug("已确认主播标识")
-                # Get additional user info
-                user_info = self.client.get_user_info(sec_uid)
-                if user_info.get("nickname"):
-                    self.state.streamer_nickname = user_info["nickname"]
-                    logger.info(
-                        f"用户昵称: {self.state.streamer_nickname}"
-                    )
                 return sec_uid
             else:
                 raise ProfileLinkError("无法从主播链接中提取账号，请使用主播主页链接")
@@ -1029,15 +1022,36 @@ def _print_once_results(
         _safe_print("=" * 48)
 
 
-def _diagnose_douyin(url: str) -> None:
-    """One read-only sample. Never load the monitoring config, state or notifier."""
+def _diagnose_douyin(url: str, observe_minutes: int = 0) -> None:
+    """Read-only diagnostics. Never load monitoring settings, disk cache or notifiers."""
     adapter = create_platform_client("douyin", debug=False)
     try:
         target = adapter.resolve(url)
-        result = adapter.client.check_live(sec_uid=target["target_id"], diagnose=True)
-        status = ("unknown" if result.get("indeterminate") or result.get("error")
-                  else "live" if result["is_live"] else "offline")
-        _safe_print(json.dumps({"status": status, "sources": result["source_diagnostics"]}))
+        started = time.monotonic()
+        deadline = started + observe_minutes * 60
+        failures = 0
+        while True:
+            sample = time.monotonic()
+            result = adapter.client.check_live(sec_uid=target["target_id"], diagnose=not observe_minutes)
+            status = ("unknown" if result.get("indeterminate") or result.get("error")
+                      else "live" if result["is_live"] else "offline")
+            output = {"status": status, "sources": result["source_diagnostics"]}
+            if observe_minutes:
+                output.update(elapsed=round(sample - started, 2),
+                              ms=round((time.monotonic() - sample) * 1000),
+                              conflict=result.get("conflict", False))
+            _safe_print(json.dumps(output))
+            if not observe_minutes:
+                break
+            if sys.stdout:
+                sys.stdout.flush()
+            failures = failures + 1 if status == "unknown" else 0
+            delay = retry_delay("douyin", result.get("error_kind", ""), failures, 10) if failures else 10
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(remaining, max(delay, result.get("cooldown", 0))))
+            if time.monotonic() >= deadline:
+                break
     except Exception as exc:
         _safe_print(json.dumps({"status": "unknown", "error": type(exc).__name__}))
         raise SystemExit(2) from None
@@ -1119,6 +1133,8 @@ def main():
         metavar="ID",
         help="按完整 ID 停用一个主播后退出",
     )
+    parser.add_argument("--observe-minutes", type=int, metavar="N",
+                        help="配合 --diagnose-douyin 限时观察日常双路检测（1 至 30 分钟）")
     parser.add_argument(
         "--label",
         help="配合 --add-streamer 保存显示名称",
@@ -1150,8 +1166,10 @@ def main():
     if args.yes and not args.remove_streamer:
         parser.error("--yes 只能与 --remove-streamer 一起使用")
 
+    if args.observe_minutes is not None and (not args.diagnose_douyin or not 1 <= args.observe_minutes <= 30):
+        parser.error("--observe-minutes 需配合 --diagnose-douyin，范围为 1 至 30 分钟")
     if args.diagnose_douyin is not None:
-        return _diagnose_douyin(args.diagnose_douyin)
+        return _diagnose_douyin(args.diagnose_douyin, args.observe_minutes or 0)
 
     # Reconfigure console level for --verbose / --quiet
     if args.verbose:
@@ -1246,6 +1264,7 @@ def main():
             service = create_monitor_service(
                 config,
                 active_entries,
+                config_path=config_path,
                 debug=args.debug,
                 enable_console_stop=True,
             )

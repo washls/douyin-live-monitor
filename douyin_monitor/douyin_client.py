@@ -16,6 +16,7 @@ from urllib.parse import unquote, urljoin, urlparse, parse_qs
 
 import requests
 from requests.adapters import HTTPAdapter
+from .room_cache import RoomCache
 from .monitor_errors import ProfileAccessError, ProfileDNSError, ProfileLinkError, failure_reason
 
 logger = logging.getLogger(__name__)
@@ -71,8 +72,6 @@ _POOL_MAXSIZE = 2
 _AUTH_REFRESH_COOLDOWN_SECONDS = 60.0
 _MAX_REDIRECTS = 5
 _ALLOWED_REDIRECT_DOMAINS = ("douyin.com", "iesdouyin.com", "amemv.com")
-_FULL_CHECK_INTERVAL_SECONDS = 300.0
-_FULL_CHECK_EVERY_OFFLINE_ROUNDS = 10
 _ROOM_PAGE_BUDGET_SECONDS = 15.0
 _MAX_ROOM_PAGE_BYTES = 4 * 1024 * 1024
 _ROOM_CHALLENGE = re.compile(
@@ -97,6 +96,38 @@ class DetectionEvidence:
     method: str
     result: Dict[str, Any]
     reason: str = ""
+
+
+@dataclass
+class _Review:
+    account: str = ""
+    last_at: float = float("-inf")
+    skipped: int = 0
+    conflict: bool = False
+    offline_needed: int = 0
+
+    def due(self, room: LiveDecision, now: float) -> bool:
+        if self.conflict or room is LiveDecision.UNKNOWN:
+            return True
+        return room is LiveDecision.OFFLINE and (
+            self.offline_needed > 0 or self.skipped >= 4 or now - self.last_at >= 120
+        )
+
+    def record(self, decision: LiveDecision, conflict: bool, now: float, both: bool) -> None:
+        self.conflict = conflict
+        if decision is LiveDecision.LIVE:
+            self.offline_needed = 2
+        elif decision is LiveDecision.UNKNOWN:
+            if self.offline_needed:
+                self.offline_needed = 2
+        elif self.offline_needed:
+            self.offline_needed -= 1
+        if decision is LiveDecision.UNKNOWN or (not both and decision is LiveDecision.LIVE):
+            self.last_at = float("-inf")
+        elif both:
+            self.last_at, self.skipped = now, 0
+        else:
+            self.skipped = min(4, self.skipped + 1)
 
 
 def _room_number(value: Any) -> str:
@@ -282,7 +313,6 @@ class DouyinClient:
         self._session_headers = dict(headers or DEFAULT_HEADERS)
         self.session = self._build_session()
 
-        self._cached_sec_uid: Optional[str] = None
         self._cached_room_id: str = ""
         self._resolved_web_room: tuple[str, str] = ("", "")
         self._cached_user_info: Dict[str, Any] = {}
@@ -294,9 +324,9 @@ class DouyinClient:
         self._resolved_url_cache: Dict[str, str] = {}
         self._profile_html_cache: Dict[str, str] = {}
         self._profile_final_url_cache: Dict[str, str] = {}
-        self._offline_rounds = 0
+        self.room_cache = RoomCache()
+        self._review = _Review()
         self._last_http: tuple[Optional[int], Optional[int]] = (None, None)
-        self._last_full_check_at = float("-inf")
         self._monotonic = time.monotonic
         self.debug = debug
 
@@ -487,7 +517,7 @@ class DouyinClient:
         The ttwid cookie from live.douyin.com is ESSENTIAL for API requests.
         Without it, the API returns empty responses even with valid a_bogus.
         """
-        if self._cookies_initialized:
+        if self._cookies_initialized or "ttwid" in self.session.cookies:
             return "ttwid" in self.session.cookies
 
         try:
@@ -552,6 +582,9 @@ class DouyinClient:
         Returns:
             Full profile URL or live stream URL
         """
+        # Canonical URLs already contain the full identity. HEAD often returns 404.
+        if re.fullmatch(r"https://www\.douyin\.com/user/[A-Za-z0-9_-]{1,256}/?(?:\?[^\s]*)?", short_url):
+            return short_url
         cached_url = self._resolved_url_cache.get(short_url)
         if cached_url:
             self.extract_sec_uid(cached_url)
@@ -661,7 +694,8 @@ class DouyinClient:
                 self._last_http = (code, None)
                 if code == 429:
                     retry = response.headers.get("Retry-After", "")
-                    cooldown = min(3600, max(60, int(retry))) if retry.isdigit() else 60
+                    valid = retry.isascii() and retry.isdecimal() and len(retry) < 8
+                    cooldown = min(3600, max(60, int(retry))) if valid else 60
                     raise ProfileAccessError("抖音请求频率受限，稍后重试", "rate_limited", cooldown)
                 if code in {401, 403, 412}:
                     raise ProfileAccessError("抖音暂时限制匿名访问", "restricted")
@@ -713,8 +747,8 @@ class DouyinClient:
         if len(matches) != 1:
             raise ProfileAccessError("抖音直播间暂未提供唯一主播身份")
         sec_uid, nickname = next(iter(matches.items()))
-        self._cached_sec_uid = sec_uid
         self._resolved_web_room = (sec_uid, expected_web_rid)
+        self.room_cache.remember(sec_uid, expected_web_rid)
         return {"sec_uid": sec_uid, "nickname": nickname, "web_rid": expected_web_rid,
                 "url": f"https://www.douyin.com/user/{sec_uid}"}
 
@@ -724,24 +758,15 @@ class DouyinClient:
         Parses the URL path and query parameters for user identifiers
         like sec_uid and sec_user_id.
         """
-        if not self._cached_sec_uid:
-            # Try to extract from URL pattern: /user/{sec_uid}
-            match = _RE_SEC_UID.search(url)
-            if match:
-                self._cached_sec_uid = match.group(1)
-            else:
-                # Try to extract sec_uid/sec_user_id from query params
-                # (common in webcast.amemv.com and iesdouyin.com URLs)
-                parsed = urlparse(url)
-                qs = parse_qs(parsed.query)
-                for key in ["sec_user_id", "sec_uid"]:
-                    vals = qs.get(key, [])
-                    if vals:
-                        self._cached_sec_uid = vals[0]
-                        logger.debug("已从查询参数提取主播标识")
-                        break
-
-        return self._cached_sec_uid or ""
+        match = _RE_SEC_UID.search(url)
+        if match:
+            return match.group(1)
+        query = parse_qs(urlparse(url).query)
+        for key in ("sec_user_id", "sec_uid"):
+            values = query.get(key, [])
+            if len(values) == 1 and re.fullmatch(r"[A-Za-z0-9_-]{1,256}", values[0]):
+                return values[0]
+        return ""
 
     def _generate_a_bogus(self, params: str) -> Dict[str, str]:
         """
@@ -888,8 +913,12 @@ class DouyinClient:
             try:
                 data = resp.json()
             except ValueError:
-                result["error"] = ("profile_api_non_json_response" if resp.text
-                                   else "profile_api_empty_response")
+                if not resp.text.strip():
+                    result.update(error="profile_api_empty_response", error_kind="empty_response")
+                elif _ROOM_CHALLENGE.search(resp.text):
+                    result.update(error="profile_api_challenge", error_kind="restricted")
+                else:
+                    result["error"] = "profile_api_non_json_response"
                 return result
 
             self._dump_debug("api_response", data, is_json=True)
@@ -999,14 +1028,17 @@ class DouyinClient:
                 result["error"] = "room_not_unique_or_missing"
                 return result
             info = rooms[0]
+            anchor = info.get("anchor")
+            if expected_sec_uid is not None:
+                identity = anchor.get("sec_uid") if isinstance(anchor, dict) else None
+                if not isinstance(identity, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", identity):
+                    result["error"] = "room_identity_missing"
+                    return result
+                if identity != expected_sec_uid:
+                    result["error"] = "room_identity_mismatch"
+                    return result
             room = info.get("room")
             if not isinstance(room, dict):
-                return result
-            anchor = info.get("anchor")
-            if expected_sec_uid is not None and (
-                not isinstance(anchor, dict) or anchor.get("sec_uid") != expected_sec_uid
-            ):
-                result["error"] = "room_identity_mismatch"
                 return result
             if isinstance(anchor, dict):
                 result["nickname"] = str(anchor.get("nickname") or "")
@@ -1240,24 +1272,10 @@ class DouyinClient:
         self._profile_html_cache.clear()
         self._profile_final_url_cache.clear()
 
-        self._ensure_cookies()
-
         # Resolve sec_uid from URL if needed
         if target_url and not sec_uid:
             final_url = self.resolve_short_link(target_url)
             sec_uid = self.extract_sec_uid(final_url)
-
-        # If the short link resolved to a live stream URL, we already have room_id
-        if self._cached_room_id and not sec_uid:
-            # Extract sec_uid from query params in the webcast URL
-            parsed = urlparse(final_url)
-            qs = parse_qs(parsed.query)
-            for key in ["sec_user_id", "sec_uid"]:
-                vals = qs.get(key, [])
-                if vals:
-                    sec_uid = vals[0]
-                    self._cached_sec_uid = sec_uid
-                    break
 
         if not sec_uid:
             logger.error("无法获取用户 sec_uid")
@@ -1300,14 +1318,16 @@ class DouyinClient:
 
         def skip(name, reason):
             diagnostics[name] = {"decision": "skipped", "reason": reason}
-            logger.debug("[%s] 跳过 | %s", name, reason)
+            if diagnose:
+                logger.debug("[%s] 跳过 | %s", name, reason)
 
-        # Only the profile and a matched public room passed both live and offline
-        # checks. The five auxiliary sources are measured, never counted as votes.
+        # A room number is only a routing hint. Each page must prove the identity again.
         now = self._monotonic()
-        full = (diagnose or now - self._last_full_check_at >= _FULL_CHECK_INTERVAL_SECONDS
-                or self._offline_rounds + 1 >= _FULL_CHECK_EVERY_OFFLINE_ROUNDS)
-        web_rid = self._resolved_web_room[1] if self._resolved_web_room[0] == sec_uid else ""
+        web_rid = (self._resolved_web_room[1] if self._resolved_web_room[0] == sec_uid
+                   else self.room_cache.lookup(sec_uid))
+        if self._review.account != sec_uid:
+            self._review = _Review(account=sec_uid)
+        review = self._review
         reliable = []
 
         def read_room():
@@ -1315,75 +1335,82 @@ class DouyinClient:
                        expected_sec_uid=sec_uid)
             if room.reason == "room_identity_mismatch":
                 self._resolved_web_room = ("", "")
+                self.room_cache.forget(sec_uid)
                 room.result["discard_web_rid"] = True
             elif room.decision is not LiveDecision.UNKNOWN:
                 self._resolved_web_room = (sec_uid, web_rid)
+                self.room_cache.remember(sec_uid, web_rid)
+            reliable.append(room)
             return room
 
-        # A direct room URL can confirm a live broadcast without a profile fetch.
-        if web_rid:
-            reliable.append(read_room())
-        if not diagnose and reliable and reliable[0].decision is LiveDecision.LIVE:
-            skip("api", "room_live")
-        elif reliable and reliable[0].result.get("cooldown"):
+        room = read_room() if web_rid else None
+        if room and room.result.get("cooldown"):
             skip("api", "rate_limited")
+        elif room and not diagnose and not review.due(room.decision, now):
+            skip("api", "room_live" if room.decision is LiveDecision.LIVE else "stable_offline")
         else:
+            self._ensure_cookies()
             profile = run("api", self.check_live_by_api, sec_uid)
             reliable.append(profile)
-            if not web_rid:
-                web_rid = _room_number(profile.result.get("web_rid"))
-                if not web_rid:
-                    skip("room_page", "no_web_rid")
-                elif not diagnose and profile.decision is LiveDecision.LIVE:
-                    self._resolved_web_room = (sec_uid, web_rid)
+            candidate = _room_number(profile.result.get("web_rid"))
+            if candidate and candidate != web_rid:
+                # A live profile can notify immediately. Verify its hint next poll
+                # before writing it to disk. Never retry a rejected room this round.
+                self._resolved_web_room = (sec_uid, candidate)
+                if not room and (diagnose or profile.decision is not LiveDecision.LIVE):
+                    web_rid = candidate
+                    read_room()
+                elif not room:
                     skip("room_page", "profile_live")
-                else:
-                    reliable.append(read_room())
+            elif not room:
+                skip("room_page", "no_web_rid")
 
         live = next((x for x in reliable if x.decision is LiveDecision.LIVE), None)
         offline = next((x for x in reliable if x.decision is LiveDecision.OFFLINE), None)
         winner = live or offline
         limited = next((x for x in reliable if x.result.get("cooldown")), None)
-        full = full and (diagnose or not live) and limited is None
-        if full:
-            self._last_full_check_at = now
-        for name, strategy in (
-            ("webcast_info_by_user", self.check_live_by_webcast_info_by_user),
-            ("html", self.check_live_by_html),
-            ("ies_api", self.check_live_by_iesdouyin_api),
-            ("webcast_api", self.check_live_by_webcast_api),
-            ("ies_share", self.check_live_by_iesdouyin_share_page),
-        ):
-            if full and not limited:
-                extra = run(name, strategy, sec_uid)
-                if diagnostics[name]["http"] == 429:
-                    limited = extra
-            else:
-                skip(name, "rate_limited" if limited else "diagnostic_only")
+        conflict = bool(live and offline)
+        if diagnose:
+            for name, strategy in (
+                ("webcast_info_by_user", self.check_live_by_webcast_info_by_user),
+                ("html", self.check_live_by_html),
+                ("ies_api", self.check_live_by_iesdouyin_api),
+                ("webcast_api", self.check_live_by_webcast_api),
+                ("ies_share", self.check_live_by_iesdouyin_share_page),
+            ):
+                if limited:
+                    skip(name, "rate_limited")
+                else:
+                    extra = run(name, strategy, sec_uid)
+                    if diagnostics[name]["http"] == 429:
+                        limited = extra
+        else:
+            review.record(winner.decision if winner else LiveDecision.UNKNOWN, conflict,
+                          now, "api" in methods and "room_page" in methods)
 
-        self._offline_rounds = 0 if full or live or not offline else self._offline_rounds + 1
         if winner:
             # Do not import a previous session ID or title from a conflicting source.
             best = dict(winner.result)
             if not best.get("nickname"):
                 best["nickname"] = next((x.result["nickname"] for x in reliable
                                          if x.result.get("nickname")), "")
-            if full:
-                best["method"] = "full_check"
         else:
-            best = self._empty_result("full_check" if full else "unknown")
+            best = self._empty_result("unknown")
             best["indeterminate"] = True
             best["error"] = next((x.reason for x in reliable if x.reason), "status_unknown")
             best["room_id"] = self._cached_room_id
-            best["error_kind"] = next((x.result["error_kind"] for x in reliable
-                                       if x.result.get("error_kind")), "parse")
+            best["error_kind"] = "parse"
         if limited:
             best.update(error_kind="rate_limited", cooldown=limited.result.get("cooldown", 60))
         elif not live:
-            for item in reliable:
-                if item.result.get("error_kind"):
-                    best["error_kind"] = item.result["error_kind"]
+            kinds = {item.result.get("error_kind") for item in reliable}
+            for kind in ("restricted", "parse", "network", "empty_response"):
+                if kind in kinds:
+                    best["error_kind"] = kind
                     break
+        if conflict:
+            logger.warning("抖音两路检测结果冲突，采用已核实的开播状态，下一轮复核")
+        best["conflict"] = conflict
         if any(item.result.get("discard_web_rid") for item in reliable):
             best.pop("web_rid", None)
             best["discard_web_rid"] = True

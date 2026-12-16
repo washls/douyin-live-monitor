@@ -78,6 +78,32 @@ def test_douyin_diagnostics_do_not_load_settings_send_or_expose_targets(monkeypa
     assert "unknown" in output and "api" in output and "private_" not in output
 
 
+def test_read_only_observation_uses_normal_checks_and_respects_cooldown(monkeypatch, capsys):
+    prepare_cli(monkeypatch, ["--diagnose-douyin", "https://www.douyin.com/user/example",
+                              "--observe-minutes", "1"])
+    monkeypatch.setattr(monitor, "load_config", Mock(side_effect=AssertionError))
+    monkeypatch.setattr(application, "create_notifier", Mock(side_effect=AssertionError))
+    elapsed = [0]
+    timer = Mock()
+    timer.monotonic.side_effect = lambda: elapsed[0]
+    timer.sleep.side_effect = lambda delay: elapsed.append(elapsed.pop() + delay)
+    monkeypatch.setattr(monitor, "time", timer)
+    adapter = Mock()
+    adapter.resolve.return_value = {"target_id": "private_user"}
+    adapter.client.check_live.side_effect = [
+        {"indeterminate": True, "error_kind": "empty_response", "source_diagnostics": {}},
+        {"is_live": False, "source_diagnostics": {}, "cooldown": 90},
+    ]
+    monkeypatch.setattr(monitor, "create_platform_client", Mock(return_value=adapter))
+    monitor.main()
+    assert elapsed == [60]
+    assert [call.args[0] for call in timer.sleep.call_args_list] == [10, 50]
+    assert adapter.client.check_live.call_count == 2
+    adapter.client.check_live.assert_called_with(sec_uid="private_user", diagnose=False)
+    adapter.close.assert_called_once()
+    assert "private" not in capsys.readouterr().out
+
+
 def test_once_releases_the_monitor_lock(monkeypatch):
     prepare_cli(monkeypatch, ["--once"])
     guard = Mock()

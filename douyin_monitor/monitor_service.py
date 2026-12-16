@@ -17,7 +17,7 @@ from .monitor_types import (
     WorkerPreparation,
 )
 from .streamer_logging import run_with_streamer_context, streamer_log_context
-from .monitor_errors import ProfileLinkError, failure_reason, transient_network_error
+from .monitor_errors import ProfileLinkError, failure_reason, retry_delay, transient_network_error
 from .platform_clients import MIN_CHECK_INTERVALS, platform_name
 from .notifier import MultiChannelNotifier
 
@@ -341,7 +341,11 @@ class MonitorService:
             self._apply_platform_cooldown(streamer_id, exc)
             if transient_network_error(exc) or error_kind in {"network", "restricted", "rate_limited", "parse", "parse_error"}:
                 attempts = self._prepare_attempts.get(streamer_id, 0)
-                delay = (10.0, 30.0, 60.0, 300.0)[min(attempts, 3)]
+                if self._platform(streamer_id) == "douyin":
+                    kind = error_kind or ("network" if transient_network_error(exc) else "")
+                    delay = retry_delay("douyin", kind, attempts + 1, self._check_delay(streamer_id))
+                else:
+                    delay = (10.0, 30.0, 60.0, 300.0)[min(attempts, 3)]
                 delay = max(delay, self._platform_cooldown.get(self._platform(streamer_id), 0) - time.monotonic())
                 self._prepare_attempts[streamer_id] = attempts + 1
                 message = self._error_reason(exc)
@@ -881,7 +885,7 @@ class MonitorService:
 
     @staticmethod
     def _error_reason(exc: Exception) -> str:
-        kinds = {"restricted": "平台访问受限", "rate_limited": "平台请求频率受限",
+        kinds = {"empty_response": "平台返回空响应", "restricted": "平台访问受限", "rate_limited": "平台请求频率受限",
                  "parse": "平台响应暂时无法解析", "parse_error": "平台响应暂时无法解析",
                  "invalid_target": "主播链接无效或未通过安全校验"}
         kind = str(getattr(exc, "error_kind", ""))
@@ -927,7 +931,7 @@ class MonitorService:
         error_kind = str(getattr(exc, "error_kind", ""))
         permanent = error_kind == "invalid_target" or isinstance(exc, ProfileLinkError)
         if not permanent and (isinstance(exc, LiveStatusUnknownError) or transient_network_error(exc)
-                              or error_kind in {"network", "restricted", "rate_limited", "parse", "parse_error"}):
+                              or error_kind in {"network", "empty_response", "restricted", "rate_limited", "parse", "parse_error"}):
             with self._lock:
                 runtime = self._runtime[streamer_id]
                 if runtime["stopped_by_user"]:
@@ -938,15 +942,8 @@ class MonitorService:
                 runtime["error_kind"] = error_kind
                 runtime["status"] = "error"
                 count = runtime["consecutive_errors"]
-            delay = min(
-                max(
-                    interval,
-                    (60.0, 120.0, 240.0, 300.0)[
-                        min(unknown_count - 1, 3)
-                    ],
-                ),
-                max(300.0, interval),
-            )
+            kind = error_kind or ("network" if transient_network_error(exc) else "")
+            delay = retry_delay(self._platform(streamer_id), kind, unknown_count, interval)
             delay = max(delay, self._platform_cooldown.get(self._platform(streamer_id), 0) - time.monotonic())
             with streamer_log_context(streamer_id):
                 logger.warning("主播 %s 状态暂时无法确认: %s", streamer_id, message)

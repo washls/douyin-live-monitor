@@ -234,7 +234,7 @@ def test_unverified_share_link_is_indeterminate(monkeypatch):
 
     assert result["is_live"] is False
     assert result["indeterminate"] is True
-    assert result["methods_tried"] == list(SOURCES)[:-1]
+    assert result["methods_tried"] == ["api"]
     assert result["source_diagnostics"]["room_page"]["reason"] == "no_web_rid"
     assert result["room_id"] == "123"
 
@@ -294,7 +294,6 @@ def test_profile_only_ordinary_poll(monkeypatch):
     client = DouyinClient()
     calls = []
     _configure_detection_stubs(monkeypatch, client, calls)
-    client._last_full_check_at = 100.0
     client._monotonic = lambda: 101.0
 
     result = client.check_live(sec_uid="sec-test")
@@ -436,33 +435,45 @@ def test_info_by_user_unusable_response_does_not_vote(response):
         client.close()
 
 
-def test_every_tenth_offline_poll_runs_diagnostics(monkeypatch):
+@pytest.mark.parametrize("ticks,reviews", [
+    (range(0, 100, 10), [0, 50]),
+    ([0, 119, 120, 200, 240], [0, 120, 240]),
+])
+def test_stable_offline_checks_only_two_sources(monkeypatch, ticks, reviews):
     client = DouyinClient()
     calls = []
     _configure_detection_stubs(monkeypatch, client, calls)
-    client._last_full_check_at = 100.0
-    client._monotonic = lambda: 101.0
-
-    for _ in range(10):
-        result = client.check_live(sec_uid="sec-test")
-
-    assert result["method"] == "full_check"
-    assert calls.count("profile_live_link") == 0
-    assert calls.count("html") == 1
-    assert calls.count("api") == 10
-
-
-def test_offline_time_deadline_is_still_five_minutes(monkeypatch):
-    client = DouyinClient()
-    calls = []
-    _configure_detection_stubs(monkeypatch, client, calls)
-    client._last_full_check_at = 100
+    client._resolved_web_room = ("test", "101")
+    client.check_live_by_room_page = Mock(return_value=_offline("room_page"))
     try:
-        client._monotonic = lambda: 399
-        assert client.check_live(sec_uid="test")["method"] == "api"
-        client._monotonic = lambda: 400
-        assert client.check_live(sec_uid="test")["method"] == "full_check"
-        assert calls.count("api") == 2 and calls.count("html") == 1
+        checked = []
+        for tick in ticks:
+            client._monotonic = lambda: tick
+            result = client.check_live(sec_uid="test")
+            assert result["method"] == "room_page"
+            if "api" in result["methods_tried"]:
+                checked.append(tick)
+        assert client.check_live_by_room_page.call_count == len(ticks)
+        assert checked == reviews and calls == ["api"] * len(reviews)
+    finally:
+        client.close()
+
+
+def test_recheck_both_until_confirmed_offline_and_after_conflict(monkeypatch):
+    client = DouyinClient()
+    monkeypatch.setattr(client, "_ensure_cookies", lambda: True)
+    client._resolved_web_room = ("test", "101")
+
+    def evidence(name, votes):
+        return [{**_offline(name), "determined": v != "?", "is_live": v == "L"} for v in votes]
+
+    client.check_live_by_room_page = Mock(side_effect=evidence("room_page", "LO?OOLOOO"))
+    client.check_live_by_api = Mock(side_effect=evidence("api", "O?OLLOO"))
+    try:
+        results = [client.check_live(sec_uid="test") for _ in range(9)]
+        assert [len(r["methods_tried"]) for r in results] == [1, 2, 2, 2, 2, 2, 2, 2, 1]
+        assert results[2]["indeterminate"]
+        assert results[4]["is_live"] and results[4]["conflict"]
     finally:
         client.close()
 
@@ -493,10 +504,10 @@ def test_adapter_checks_bound_room_even_when_profile_fails(monkeypatch, status, 
         assert bool(result.get("error")) is (expected == "unknown")
         assert result["session_id"] == ("" if status is None else "200000001")
         assert result["live_url"] == "https://live.douyin.com/100000001"
-        assert get.call_count == (1 if status == 2 else 8)
+        assert get.call_count == (1 if status == 2 else 3)
         if status != 2:
             assert result["source_diagnostics"]["api"]["retries"] == 1
-            assert len(set(result["methods_tried"])) == 7
+            assert result["methods_tried"] == ["room_page", "api"]
         assert page.closed
     finally:
         adapter.close()
@@ -543,7 +554,7 @@ def test_direct_room_resolution_supplies_web_number_only_for_matching_user(monke
         client.close()
 
 
-def test_slow_full_chain_still_visits_each_source_once(monkeypatch):
+def test_slow_profile_does_not_trigger_diagnostics(monkeypatch):
     client = DouyinClient()
     calls = []
     _configure_detection_stubs(monkeypatch, client, calls)
@@ -560,8 +571,7 @@ def test_slow_full_chain_still_visits_each_source_once(monkeypatch):
     result = client.check_live(sec_uid="sec-test")
 
     assert result["indeterminate"] and not result["is_live"]
-    assert calls == list(SOURCES)[:-1]
-    assert result["methods_tried"] == list(SOURCES)[:-1]
+    assert calls == result["methods_tried"] == ["api"]
 
 
 def test_profile_page_is_fetched_once_and_captcha_is_not_decisive(monkeypatch):
@@ -758,7 +768,6 @@ def test_serialized_profile_room_is_reused_only_for_its_own_anchor(monkeypatch):
         assert result["web_rid"] == "101" and result["room_id"] == "202"
         assert client.check_live(sec_uid="test")["is_live"]
         matched.assert_called_once_with("101", expected_sec_uid="test")
-        client._last_full_check_at = client._monotonic()
         assert client.check_live(sec_uid="other")["indeterminate"]
         assert matched.call_count == 1
     finally:
@@ -811,6 +820,36 @@ def test_profile_fast_live_does_not_wait_for_diagnostic_sources(monkeypatch, cap
         assert "private_body" not in caplog.text and uid not in caplog.text
         assert "HTTP=200" in caplog.text and "跳过" in caplog.text
         client.session.get.assert_called_once()
+    finally:
+        client.close()
+
+
+def test_canonical_profile_needs_no_head_and_never_reuses_another_identity():
+    adapter = DouyinAdapter()
+    adapter.client.session.head = Mock(side_effect=AssertionError)
+    adapter.client.session.get = Mock(side_effect=AssertionError)
+    try:
+        for user in ("first", "second"):
+            url = "https://www.douyin.com/user/" + user
+            assert adapter.resolve(url)["target_id"] == user
+        assert not adapter.client.extract_sec_uid("https://v.douyin.com/synthetic/")
+        adapter.client.session.head.assert_not_called()
+        adapter.client.session.get.assert_not_called()
+    finally:
+        adapter.close()
+
+
+def test_profile_challenge_does_not_refresh_or_request_diagnostic_sources(monkeypatch):
+    client = DouyinClient()
+    monkeypatch.setattr(client, "_ensure_cookies", lambda: True)
+    monkeypatch.setattr(client, "_generate_a_bogus", lambda _: {})
+    client._refresh_auth_session = Mock(side_effect=AssertionError)
+    client.session.get = Mock(return_value=FakeResponse(text="<title>安全验证</title>"))
+    try:
+        result = client.check_live(sec_uid="test")
+        assert result["indeterminate"] and result["error_kind"] == "restricted"
+        client.session.get.assert_called_once()
+        client._refresh_auth_session.assert_not_called()
     finally:
         client.close()
 

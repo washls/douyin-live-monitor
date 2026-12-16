@@ -1,0 +1,105 @@
+"""Bounded, best-effort hints for finding a room. Never store live status."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import tempfile
+import threading
+import time
+
+logger = logging.getLogger(__name__)
+_TTL = 30 * 86400
+_LIMIT = 100
+
+
+def _key(sec_uid: str) -> str:
+    return hashlib.sha256(sec_uid.encode("utf-8")).hexdigest()
+
+
+def _valid_room(value: object) -> bool:
+    return isinstance(value, str) and bool(re.fullmatch("[0-9]{1,32}", value) and value.strip("0"))
+
+
+class RoomCache:
+    """Shared by all Douyin workers in one monitor service."""
+
+    def __init__(self, path: Path | None = None):
+        self._lock = threading.Lock()
+        self._path = path
+        self._entries: dict[str, dict] = {}
+        if path is None:
+            return
+        try:
+            if path.stat().st_size > 65536:
+                return
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError, RecursionError):
+            logger.warning("无法读取抖音房间缓存，将重新核对房间")
+            return
+        if isinstance(data, dict):
+            for key, item in data.items():
+                if (re.fullmatch("[a-f0-9]{64}", key) and isinstance(item, dict)
+                        and _valid_room(item.get("web_rid")) and type(item.get("verified_at")) is int):
+                    self._entries[key] = {"web_rid": item["web_rid"], "verified_at": item["verified_at"]}
+            self._prune(int(time.time()))
+
+    def _prune(self, now: int) -> None:
+        for key, item in list(self._entries.items()):
+            if not 0 <= now - item["verified_at"] < _TTL:
+                del self._entries[key]
+        if len(self._entries) > _LIMIT:
+            keys = sorted(self._entries, key=lambda key: self._entries[key]["verified_at"])
+            for key in keys[:-_LIMIT]:
+                del self._entries[key]
+
+    def lookup(self, sec_uid: str) -> str:
+        with self._lock:
+            self._prune(int(time.time()))
+            return self._entries.get(_key(sec_uid), {}).get("web_rid", "")
+
+    def remember(self, sec_uid: str, web_rid: str) -> None:
+        if not sec_uid or not _valid_room(web_rid):
+            return
+        with self._lock:
+            now = int(time.time())
+            key = _key(sec_uid)
+            old = self._entries.get(key)
+            # Coalesce renewals to avoid writing the file on every poll.
+            if old and old["web_rid"] == web_rid and 0 <= now - old["verified_at"] < 3600:
+                return
+            self._entries[key] = {"web_rid": web_rid, "verified_at": now}
+            self._prune(now)
+            self._save()
+
+    def forget(self, sec_uid: str) -> None:
+        with self._lock:
+            if self._entries.pop(_key(sec_uid), None):
+                self._save()
+
+    def _save(self) -> None:
+        if self._path is None:
+            return
+        temp = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=self._path.parent,
+                prefix=".douyin_room_cache.", suffix=".tmp", delete=False,
+            ) as stream:
+                temp = Path(stream.name)
+                json.dump(self._entries, stream)
+            os.replace(temp, self._path)
+        except OSError:
+            logger.warning("无法保存抖音房间缓存，本次运行仅使用内存")
+            self._path = None
+            if temp:
+                try:
+                    temp.unlink(missing_ok=True)
+                except OSError:
+                    pass

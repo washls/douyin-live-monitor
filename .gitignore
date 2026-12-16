@@ -23,6 +23,7 @@ monitor.log*
 
 # Runtime state
 .monitor_state.json
+.douyin_room_cache.json
 
 # IDE
 .vscode/

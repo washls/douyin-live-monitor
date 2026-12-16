@@ -7,6 +7,8 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 
 from .douyin_client import DouyinClient
+from .platform_clients import DouyinAdapter
+from .room_cache import RoomCache
 from .monitor_service import EventCallback, MonitorService
 from .notifier import MultiChannelNotifier, PushDispatcher, ServerChanNotifier
 from .push_config import selected_channels
@@ -89,9 +91,11 @@ def create_monitor_service(
     debug: bool = False,
     on_event: Optional[EventCallback] = None,
     enable_console_stop: bool = False,
+    config_path: Optional[Path] = None,
 ) -> MonitorService:
     """Assemble clients, notifiers, workers and the shared scheduler."""
     normalized = normalize_app_config(config)
+    room_cache = RoomCache(config_path.parent / ".douyin_room_cache.json" if config_path else None)
     dispatcher = PushDispatcher()
     service = None
 
@@ -109,6 +113,8 @@ def create_monitor_service(
                 on_report=lambda delivery: report(str(entry["id"]), delivery),
             ),
         )
+        if isinstance(worker.client, DouyinAdapter):
+            worker.client.client.room_cache = room_cache
         worker.notifier.cancelled = lambda: worker._stop_event.is_set() or (
             service is not None and service._stop_event.is_set()
         )

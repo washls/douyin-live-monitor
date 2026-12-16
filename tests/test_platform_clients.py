@@ -453,7 +453,7 @@ def test_douyin_wrapper_preserves_existing_calls_and_room_session(monkeypatch):
     assert result["status"] == "live"
     assert result["session_id"] == "synthetic_session"
     assert result["live_url"] == "https://www.douyin.com/user/synthetic_user"
-    assert [kind for kind, _value in calls] == ["resolve", "extract", "info", "check"]
+    assert [kind for kind, _value in calls] == ["resolve", "extract", "check"]
     adapter.close()
     assert adapter.client.closed
 
@@ -494,7 +494,7 @@ def test_douyin_live_room_resolves_profile_and_keeps_session_separate(monkeypatc
     adapter = clients.create_platform_client("douyin")
     direct = adapter.resolve(url)
     profile = adapter.resolve("https://www.douyin.com/user/synthetic_user")
-    assert direct == profile
+    assert profile == {**direct, "nickname": ""}
     assert adapter.client.room_calls == ["https://live.douyin.com/100000001"]
     adapter.client.results = [
         {"is_live": True, "room_id": "synthetic_session_one"},
