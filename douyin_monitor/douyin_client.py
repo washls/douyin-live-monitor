@@ -538,19 +538,13 @@ class DouyinClient:
         return finished
 
     def _ensure_cookies(self) -> bool:
-        """Obtain initial cookies by visiting Douyin and live.douyin.com.
-
-        The ttwid cookie from live.douyin.com is ESSENTIAL for API requests.
-        Without it, the API returns empty responses even with valid a_bogus.
-        """
+        """Initialize anonymous cookies once and let the session handle updates."""
         if self._cookies_initialized or "ttwid" in self.session.cookies:
             return "ttwid" in self.session.cookies
 
         try:
             logger.info("获取初始 Cookie...")
 
-            # Step 1: Visit live.douyin.com first — this gives the critical
-            #         ttwid cookie that the API requires for authentication.
             resp = self.session.get(
                 "https://live.douyin.com",
                 timeout=15,
@@ -802,28 +796,6 @@ class DouyinClient:
                 return values[0]
         return ""
 
-    def _generate_a_bogus(self, params: str) -> Dict[str, str]:
-        """
-        Generate a_bogus signature using pure Python (no Node.js dependency).
-
-        Args:
-            params: URL query string to sign
-
-        Returns:
-            Dict with 'a_bogus' and 'msToken' keys
-        """
-        try:
-            from .abogus import generate_signatures
-            ua = self.session.headers.get("User-Agent", "")
-            a_bogus, ms_token = generate_signatures(params, ua)
-            return {"a_bogus": a_bogus, "msToken": ms_token}
-        except ImportError:
-            logger.warning("abogus 模块未找到，签名生成失败")
-            return {"a_bogus": "", "msToken": ""}
-        except Exception as e:
-            logger.warning("签名生成异常 (%s)", type(e).__name__)
-            return {"a_bogus": "", "msToken": ""}
-
     def check_live_by_html(self, sec_uid: str) -> Dict[str, Any]:
         """Read the requested profile's structured live state."""
         result = self._empty_result("html")
@@ -884,54 +856,17 @@ class DouyinClient:
     def _profile_attempt(self, sec_uid: str) -> Dict[str, Any]:
         result = self._empty_result("api")
         try:
-            # Build API params
-            params = {
-                "sec_user_id": sec_uid,
-                "source": "channel_pc_web",
-                "publish_video_strategy_type": "2",
-                "device_platform": "webapp",
-                "aid": "6383",
-                "channel": "channel_pc_web",
-                "pc_client_type": "1",
-                "version_code": "170400",
-                "version_name": "17.4.0",
-                "cookie_enabled": "true",
-                "screen_width": "1920",
-                "screen_height": "1080",
-                "browser_language": "zh-CN",
-                "browser_platform": "Win32",
-                "browser_name": "Chrome",
-                "browser_version": "120.0.0.0",
-                "browser_online": "true",
-                "engine_name": "Blink",
-                "engine_version": "120.0.0.0",
-                "os_name": "Windows",
-                "os_version": "10",
-                "cpu_core_num": "8",
-                "device_memory": "8",
-                "platform": "PC",
-                "downlink": "10",
-                "effective_type": "4g",
-                "round_trip_time": "50",
-            }
-
-            url = "https://www.douyin.com/aweme/v1/web/user/profile/other/"
+            # Keep the anonymous session stable across polls. A fresh random
+            # token on each request can replace a server-issued cookie.
             logger.debug("[API检测] 请求用户资料")
-
-            params_str = "&".join(f"{k}={v}" for k, v in params.items())
-            bogus = self._generate_a_bogus(params_str)
-            if bogus.get("a_bogus"):
-                params["a_bogus"] = bogus["a_bogus"]
-            if bogus.get("msToken"):
-                params["msToken"] = bogus["msToken"]
-                self.session.cookies.set("msToken", bogus["msToken"], domain=".douyin.com")
-
             resp = self.session.get(
-                url, params=params, timeout=15,
+                "https://www.douyin.com/aweme/v1/web/user/profile/other/",
+                params={"device_platform": "webapp", "aid": "6383", "sec_user_id": sec_uid},
                 headers={
                     "Referer": f"https://www.douyin.com/user/{sec_uid}",
-                    "Accept": "application/json, text/plain, */*",
+                    "Accept": "application/json",
                 },
+                timeout=15, allow_redirects=False,
             )
             self._observe_response(resp)
             if resp.status_code != 200:
@@ -941,7 +876,7 @@ class DouyinClient:
                     retry = resp.headers.get("Retry-After", "")
                     valid = retry.isascii() and retry.isdecimal() and len(retry) < 8
                     result["cooldown"] = min(3600, max(60, int(retry))) if valid else 60
-                elif resp.status_code in (401, 403, 412):
+                elif resp.status_code in (301, 302, 303, 307, 308, 401, 403, 412):
                     result["error_kind"] = "restricted"
                 return result
             try:

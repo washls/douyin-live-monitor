@@ -93,12 +93,42 @@ def build_client_with_stale_session(monkeypatch, replacement_session):
         "Session",
         lambda: replacement_session,
     )
-    monkeypatch.setattr(
-        client,
-        "_generate_a_bogus",
-        lambda _params: {"a_bogus": "signed", "msToken": "token"},
-    )
     return client, stale_session
+
+
+def test_profile_poll_preserves_session_and_uses_only_required_query_fields():
+    client = DouyinClient()
+    client.session.cookies.set("msToken", "server-value", domain=".douyin.com")
+    client.session.get = Mock(return_value=FakeResponse(payload={
+        "status_code": 0, "user": {"sec_uid": "example", "live_status": 0},
+    }))
+    try:
+        for _ in range(2):
+            result = client.check_live_by_api("example")
+            assert result["determined"] and not result["is_live"]
+        assert client.session.get.call_count == 2
+        for request in client.session.get.call_args_list:
+            assert request.kwargs["params"] == {
+                "device_platform": "webapp", "aid": "6383", "sec_user_id": "example",
+            }
+            assert request.kwargs["allow_redirects"] is False
+        assert client.session.cookies.get("msToken") == "server-value"
+    finally:
+        client.close()
+
+
+def test_profile_redirect_does_not_confirm_status_or_start_fresh_session():
+    client = DouyinClient()
+    client.session.get = Mock(return_value=FakeResponse(status_code=302, headers={
+        "Location": "https://www.douyin.com/passport/verify",
+    }))
+    client._refresh_auth_session = Mock(side_effect=AssertionError)
+    try:
+        result = client.check_live_by_api("example")
+        assert not result["determined"] and result["error_kind"] == "restricted"
+        client.session.get.assert_called_once()
+    finally:
+        client.close()
 
 
 def test_empty_profile_api_response_rebuilds_session_and_retries_once(monkeypatch):
@@ -364,7 +394,6 @@ def test_only_web_number_is_needed_for_bound_room_check(monkeypatch, room_id, we
 @pytest.mark.parametrize("state", ["live", "offline", "missing", "invalid", "wrong_user", "failed"])
 def test_strategy_evidence_is_bound_to_explicit_status(monkeypatch, name, state):
     client = DouyinClient()
-    monkeypatch.setattr(client, "_generate_a_bogus", lambda _params: {})
     uid = "other" if state == "wrong_user" else "test"
     user = {"sec_uid": uid, "nickname": "示例主播"}
     room = {"owner": user, "id_str": "202"}
@@ -485,7 +514,6 @@ def test_adapter_checks_bound_room_even_when_profile_fails(monkeypatch, status, 
     url = "https://www.douyin.com/user/synthetic_user"
     monkeypatch.setattr(client, "resolve_short_link", lambda target: target)
     monkeypatch.setattr(client, "_ensure_cookies", lambda: True)
-    monkeypatch.setattr(client, "_generate_a_bogus", lambda _params: {})
     monkeypatch.setattr(client, "_validate_redirect_target", lambda target: target)
     monkeypatch.setattr(client, "_refresh_auth_session", Mock(return_value=True))
     client._resolved_web_room = adapter._web_room = ("synthetic_user", "100000001")
@@ -740,7 +768,6 @@ def test_room_redirect_private_dns_and_size_limits(monkeypatch):
 def test_profile_api_keeps_internal_and_web_room_ids_separate(monkeypatch):
     client = DouyinClient()
     monkeypatch.setattr(client, "_ensure_cookies", lambda: True)
-    monkeypatch.setattr(client, "_generate_a_bogus", lambda _params: {})
     client.session.get = lambda *_a, **_kw: FakeResponse(payload={
         "status_code": 0, "user": {"sec_uid": "synthetic_user", "nickname": "示例主播",
                                    "live_status": 1, "room_id": "200000001",
@@ -757,7 +784,6 @@ def test_profile_api_keeps_internal_and_web_room_ids_separate(monkeypatch):
 def test_serialized_profile_room_is_reused_only_for_its_own_anchor(monkeypatch):
     client = DouyinClient()
     monkeypatch.setattr(client, "_ensure_cookies", lambda: True)
-    monkeypatch.setattr(client, "_generate_a_bogus", lambda _: {})
     profile = {"sec_uid": "test", "live_status": 1, "room_id_str": "202",
                "room_data": json.dumps({"status": 2, "owner": {"web_rid": "101"}})}
     client.session.get = Mock(return_value=FakeResponse(payload={"status_code": 0, "user": profile}))
@@ -796,7 +822,6 @@ def test_profile_link_distinguishes_web_and_internal_room_ids(monkeypatch):
 ])
 def test_profile_needs_explicit_consistent_status_and_identity(monkeypatch, user):
     client = DouyinClient()
-    monkeypatch.setattr(client, "_generate_a_bogus", lambda _: {})
     client.session.get = Mock(return_value=FakeResponse(payload={"status_code": 0, "user": user}))
     try:
         assert client._evidence(client.check_live_by_api("test")).decision.value == "unknown"
@@ -808,7 +833,6 @@ def test_profile_fast_live_does_not_wait_for_diagnostic_sources(monkeypatch, cap
     client = DouyinClient()
     uid = "private_profile_marker"
     monkeypatch.setattr(client, "_ensure_cookies", lambda: True)
-    monkeypatch.setattr(client, "_generate_a_bogus", lambda _: {})
     client.session.get = Mock(return_value=FakeResponse(text="private_body", payload={
         "status_code": 0, "user": {"sec_uid": uid, "live_status": 1, "room_id": "200000001"},
     }))
@@ -842,7 +866,6 @@ def test_canonical_profile_needs_no_head_and_never_reuses_another_identity():
 def test_profile_challenge_does_not_refresh_or_request_diagnostic_sources(monkeypatch):
     client = DouyinClient()
     monkeypatch.setattr(client, "_ensure_cookies", lambda: True)
-    monkeypatch.setattr(client, "_generate_a_bogus", lambda _: {})
     client._refresh_auth_session = Mock(side_effect=AssertionError)
     client.session.get = Mock(return_value=FakeResponse(text="<title>安全验证</title>"))
     try:
@@ -906,7 +929,6 @@ def test_blocked_profile_does_not_trigger_session_refresh_or_false_offline(monke
 def test_profile_rate_limit_skips_refresh_and_diagnostics(monkeypatch):
     client = DouyinClient()
     monkeypatch.setattr(client, "_ensure_cookies", lambda: True)
-    monkeypatch.setattr(client, "_generate_a_bogus", lambda _: {})
     client.session.get = Mock(return_value=FakeResponse(status_code=429, headers={"Retry-After": "90"}))
     try:
         result = client.check_live(sec_uid="test")
