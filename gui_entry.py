@@ -197,9 +197,10 @@ def _prepare_frozen_cli_console() -> bool:
         return False
 
 
-def main() -> None:
+def main(*, force_gui: bool = False) -> None:
     if (
-        not sys.argv[1:]
+        force_gui
+        or not sys.argv[1:]
         or "--gui" in sys.argv[1:]
         or "--autostart" in sys.argv[1:]
     ):
@@ -209,6 +210,9 @@ def main() -> None:
         parser.add_argument("--debug", action="store_true")
         parser.add_argument("--autostart", action="store_true")
         args, unknown = parser.parse_known_args()
+        if not args.config.strip():
+            _prepare_frozen_cli_console()
+            parser.error("--config 的值不能为空")
         if unknown:
             _prepare_frozen_cli_console()
             parser.error(f"GUI 模式不支持参数: {' '.join(unknown)}")

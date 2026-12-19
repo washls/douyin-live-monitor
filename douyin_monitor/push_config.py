@@ -174,11 +174,17 @@ def normalize_channel(mapping: Mapping[str, Any]) -> dict[str, Any]:
     return {"id": channel_id, "type": channel_type, "name": name, "config": config}
 
 
-def _url_identity(value: str) -> tuple:
+def destination_query(query: str, *, signed_dingtalk: bool) -> list[tuple[str, str]]:
+    """Ignore only parameters that the transport replaces on every send."""
+    return [(key, value) for key, value in parse_qsl(query, keep_blank_values=True)
+            if not signed_dingtalk or key not in {"timestamp", "sign"}]
+
+
+def _url_identity(value: str, *, signed_dingtalk: bool = False) -> tuple:
     parsed = urlsplit(value)
     return (
         parsed.scheme, parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80),
-        parsed.path, tuple(sorted(parse_qsl(parsed.query, keep_blank_values=True))),
+        parsed.path or "/", tuple(sorted(destination_query(parsed.query, signed_dingtalk=signed_dingtalk))),
     )
 
 
@@ -194,7 +200,10 @@ def _destination(channel: Mapping[str, Any]) -> tuple:
         return channel_type, _url_identity(config["server_url"]), config[
             "device_key" if channel_type == "bark" else "topic"
         ]
-    return channel_type, _url_identity(config["url" if channel_type == "webhook" else "webhook_url"])
+    return channel_type, _url_identity(
+        config["url" if channel_type == "webhook" else "webhook_url"],
+        signed_dingtalk=channel_type == "dingtalk" and bool(config.get("secret")),
+    )
 
 
 def normalize_push_config(mapping: Mapping[str, Any]) -> dict[str, Any]:

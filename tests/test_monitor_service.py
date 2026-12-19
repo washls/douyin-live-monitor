@@ -888,3 +888,60 @@ def test_daily_rejected_notification_is_submitted_once_per_minute(monkeypatch, a
     assert post.call_count == 1
     assert service._daily_reminder_minutes_sent == {57}
     service.close()
+
+
+def test_daily_deadline_wakes_scheduler_without_finished_checks(monkeypatch):
+    from datetime import datetime
+
+    clock = Mock()
+    monkeypatch.setattr("douyin_monitor.monitor_service.datetime", clock)
+    notifier = FakeNotifier()
+    service = MonitorService([streamer("one")], FakeWorker, service_notifier=notifier, check_interval=600)
+    service.prepare_all()
+    service._runtime["one"].update(status="live")
+    service._next_due["one"] = time.monotonic() + 600
+    clock.now.return_value = datetime(2026, 12, 19, 23, 56, 30)
+    assert service._seconds_until_next_due() == pytest.approx(30, abs=0.05)
+    for day, minute in [(19, 57), (19, 58), (19, 59), (20, 57)]:
+        clock.now.return_value = datetime(2026, 12, day, 23, minute)
+        service._collect_finished()
+        service._collect_finished()
+    assert [minute for _, minute in notifier.daily_messages] == [57, 58, 59, 57]
+    service.close()
+
+
+def test_stop_before_run_is_not_lost():
+    factory = Mock(side_effect=AssertionError("unexpected preparation"))
+    service = MonitorService([streamer("one")], factory)
+    service.stop()
+    assert service.run()
+    factory.assert_not_called()
+
+
+def test_deferred_startup_after_all_initial_preparations_failed():
+    notifier = FakeNotifier()
+    service = MonitorService([streamer("one")], FakeWorker,
+                             service_notifier=notifier, startup_notify=True)
+    service._initial_attempts.add("one")
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        service._notification_executor = executor
+        service._check_startup_notification()
+        assert not service._startup_sent
+        service.prepare_all()
+        service._check_startup_notification()
+        service._check_startup_notification()
+    assert len(notifier.messages) == 1
+    service.close()
+
+
+@pytest.mark.parametrize("url,expected", [
+    ("https://www.douyin.com/user/example?track=PRIVATE#fragment", "https://www.douyin.com/user/example"),
+    ("https://v.douyin.com/PRIVATE/", ""),
+    ("https://www.douyin.com/?sec_uid=PRIVATE", ""),
+])
+def test_fault_link_excludes_tracking_and_unresolved_short_links(url, expected):
+    service = MonitorService([dict(streamer("one"), url=url)], FakeWorker)
+    service._start_fault("one", "网络故障")
+    service._queue_fault_alert("one", "error")
+    assert service._pending_alerts["one", "error"]["live_url"] == expected
+    service.close()

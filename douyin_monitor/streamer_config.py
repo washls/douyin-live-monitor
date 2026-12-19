@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from hashlib import sha256
 import json
 import os
 import re
@@ -209,12 +211,55 @@ def _backup_config_bytes(backup: Path, original: bytes) -> None:
         backup_temp.unlink(missing_ok=True)
 
 
+class ConfigSnapshot(dict):
+    """A loaded JSON document with an in-memory revision, never serialized to disk."""
+
+    def __init__(self, values: Mapping[str, Any], source: bytes | None):
+        super().__init__(values)
+        self.revision = sha256(source).digest() if source is not None else None
+
+
+@contextmanager
+def _config_write_lock(path: Path):
+    # Lock a stable sibling. Atomic replacement changes the config file's inode.
+    # The OS releases the lock on close (also on crash). Never unlink a live lock.
+    with path.with_name(f".{path.name}.lock").open("a+b") as handle:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise OSError("其他程序正在保存配置，请稍后重试") from exc
+        yield
+
+
 def save_config_atomic(config_path: Path, config: Mapping[str, Any]) -> None:
     """Atomically replace a JSON config without leaving partial contents."""
     config_path = Path(config_path)
     config_path.parent.mkdir(parents=True, exist_ok=True)
-    if config_path.exists():
-        original = config_path.read_bytes()
+    with _config_write_lock(config_path):
+        try:
+            original = config_path.read_bytes()
+        except FileNotFoundError:
+            original = None
+        if isinstance(config, ConfigSnapshot):
+            revision = sha256(original).digest() if original is not None else None
+            if revision != config.revision:
+                raise ValueError("配置已被其他程序修改或删除。为保留最新内容，请重新打开程序后再操作。")
+        payload = (json.dumps(config, ensure_ascii=False, indent=4) + "\n").encode("utf-8")
+        _replace_config(config_path, original, payload, has_channels="channels" in config)
+        if isinstance(config, ConfigSnapshot):
+            config.revision = sha256(payload).digest()
+
+
+def _replace_config(
+    config_path: Path, original: bytes | None, payload: bytes, *, has_channels: bool
+) -> None:
+    if original is not None:
         old = json.loads(original.decode("utf-8"))
         old_entries = old.get(STREAMERS_KEY, [])
         if any(isinstance(item, str) or (
@@ -223,7 +268,7 @@ def save_config_atomic(config_path: Path, config: Mapping[str, Any]) -> None:
             _backup_config_bytes(
                 config_path.with_name(f"{config_path.name}.pre-v1.8.0.bak"), original
             )
-        if "channels" not in old and "channels" in config:
+        if "channels" not in old and has_channels:
             _backup_config_bytes(
                 config_path.with_name(f"{config_path.name}.pre-v1.9.0.bak"), original
             )
@@ -234,11 +279,8 @@ def save_config_atomic(config_path: Path, config: Mapping[str, Any]) -> None:
             os.O_WRONLY | os.O_CREAT | os.O_EXCL,
             0o600,
         )
-        with os.fdopen(
-            descriptor, "w", encoding="utf-8", newline="\n"
-        ) as handle:
-            json.dump(config, handle, ensure_ascii=False, indent=4)
-            handle.write("\n")
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temp_path, config_path)

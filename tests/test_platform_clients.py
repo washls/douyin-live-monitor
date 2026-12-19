@@ -593,3 +593,30 @@ def test_direct_douyin_room_uses_bounded_resolver_without_short_link_head(monkey
     assert prepared["url"] == "https://www.douyin.com/user/synthetic_user"
     assert adapter.client.room_calls == ["https://live.douyin.com/100000001"]
     adapter.client.resolve_short_link.assert_not_called()
+
+
+@pytest.mark.parametrize("once", [True, False])
+def test_bilibili_preparation_carries_metadata_cooldown(monkeypatch, once):
+    from concurrent.futures import Future
+    from douyin_monitor.monitor_service import MonitorService
+    from monitor import DouyinLiveMonitor
+
+    adapter, session = build(monkeypatch, "bilibili", [
+        FakeResponse({"code": 0, "data": {"room_id": 100000001}}),
+        FakeResponse(status=429, headers={"Retry-After": "90"}),
+    ])
+    entry = {"platform": "bilibili", "id": "one", "url": "https://live.bilibili.com/100000001"}
+    worker = DouyinLiveMonitor({}, entry["url"], client=adapter, notifier=Mock())
+    service = MonitorService([entry], lambda _entry: worker)
+    monkeypatch.setattr("douyin_monitor.monitor_service.time.monotonic", lambda: 100.0)
+    try:
+        if once:
+            assert service.check_all_once() == {}
+        else:
+            future = Future()
+            future.set_result((worker, worker.prepare()))
+            service._collect_preparation("one", future)
+        assert service._platform_cooldown == {"bilibili": 190.0}
+        assert len(session.calls) == 2
+    finally:
+        service.close()

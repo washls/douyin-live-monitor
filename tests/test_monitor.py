@@ -148,11 +148,11 @@ class NotifierTests(unittest.TestCase):
     def test_short_link_redirect_is_cached(self):
         client = DouyinClient()
         redirect = Mock(
-            is_redirect=True,
+            status_code=302, is_redirect=True,
             headers={"Location": "https://www.douyin.com/user/sec_uid_1"},
         )
         response = Mock(
-            is_redirect=False,
+            status_code=200, is_redirect=False,
             url="https://www.douyin.com/user/sec_uid_1",
         )
         client.session.head = Mock(side_effect=[redirect, response])
@@ -373,7 +373,7 @@ class MonitorControlTests(unittest.TestCase):
         )
 
     def test_invalid_legacy_streamer_does_not_block_empty_config(self):
-        config = {"streamers": [], "max_concurrent_checks": 2}
+        config = {"max_concurrent_checks": 2}
         legacy = {"target_url": "https://example.com/not-douyin"}
 
         with TemporaryDirectory() as temp_dir, patch(

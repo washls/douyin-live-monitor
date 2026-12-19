@@ -6,7 +6,7 @@
   <h1>多平台直播监控与开播提醒工具</h1>
 
 <p>
-  <strong>直播监听器</strong> · Python 3.9+ · Windows / Linux / macOS · v1.9.3 · PolyForm NC 1.0.0
+  <strong>直播监听器</strong> · Python 3.9+ · Windows / Linux / macOS · v1.9.4 · PolyForm NC 1.0.0
 </p>
 
 <p>
@@ -27,7 +27,7 @@
 
 ## 下载与快速开始
 
-Windows 用户可以直接从 [最新版下载页](https://github.com/washls/douyin-live-monitor/releases/latest) 下载 `douyin-monitor-v1.9.3.exe`，不需要安装 Python。
+当前修复支线生成的文件为 `douyin-monitor-v1.9.4.exe`，可以在独立目录中使用。已发布的 Windows 版本请见 [正式版下载页](https://github.com/washls/douyin-live-monitor/releases/latest)。
 
 1. 双击 EXE 打开图形界面。任务栏只保留图形界面，不会创建终端窗口。
 2. 打开“推送设置”，添加接收渠道，选择“全部推送”或“指定渠道”并保存。
@@ -42,6 +42,17 @@ Windows 界面优先使用微软雅黑 UI，正文与列表采用一致的 10pt 
 推送设置页与渠道列表独立滚动：鼠标在渠道列表上时滚轮只滚动列表，在页面其他区域时只滚动页面。列表到达顶部或底部后，继续滚动仍保持页面位置；Shift 加滚轮可横向查看渠道列。
 
 Windows 从任务栏或托盘恢复窗口时，界面完成绘制后一次显示，恢复后保留当前页面和滚动位置；最小化时继续提供窗口缩略图预览。
+
+## v1.9.4 本地修复版
+
+- 修复抖音下播后再次开播可能重复通知的问题。短链接遇到临时错误时会重试，哔哩哔哩初始化遇到限流时会暂停同平台请求。
+- 每日提醒独立于检测间隔，按本机时间在 23:57、23:58 和 23:59 汇总最近确认正在直播的抖音主播。初始化全部失败后首次恢复时，仍能发送已启用的启动通知。
+- 主播增删改保存失败时保留原配置。其他程序已修改配置时，请重新打开界面后再保存。清空主播列表后不会重新导入旧记录，自定义配置也不会导入默认目录的记录。
+- 等效的根路径和启用加签的钉钉地址会被识别为同一推送目标。如提示目的地重复，请在原配置的副本中只保留一个目标，并同步调整所选渠道。
+- 故障与恢复通知移除观看链接的查询参数，未解析的短链接会被省略。渠道编辑器会提示 HTTP 明文传输风险。
+- 单次检测无主播时直接返回失败，结束时不等待按键。窗口图标加载失败时仍可正常启动。
+
+使用修复版前请先退出其他监控实例。首次启动使用独立目录中的配置，如需沿用原配置，请只复制所需配置文件。回退时退出修复版，再运行原目录的 [v1.9.3](https://github.com/washls/douyin-live-monitor/releases/tag/v1.9.3)。
 
 ## v1.9.3 抖音检测提速
 
@@ -296,8 +307,8 @@ python monitor.py --version
 给 EXE 传入上述命令行参数时会进入命令行模式。例如：
 
 ```powershell
-Start-Process -FilePath .\douyin-monitor-v1.9.3.exe -ArgumentList '--once' -NoNewWindow -Wait
-Start-Process -FilePath .\douyin-monitor-v1.9.3.exe -ArgumentList '--list-streamers' -NoNewWindow -Wait
+Start-Process -FilePath .\douyin-monitor-v1.9.4.exe -ArgumentList '--once' -NoNewWindow -Wait
+Start-Process -FilePath .\douyin-monitor-v1.9.4.exe -ArgumentList '--list-streamers' -NoNewWindow -Wait
 ```
 
 正式 EXE 使用 Windows GUI 子系统，PowerShell 直接执行时不会自动等待。使用上面的 `Start-Process` 写法可以让命令行输出留在当前终端，并等待任务结束后再返回提示符。

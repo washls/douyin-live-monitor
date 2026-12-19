@@ -226,3 +226,19 @@ def test_webhook_authentication_headers_are_copied_and_not_shared_with_defaults(
     result["config"]["headers"]["X-Client"] = "changed"
     assert headers["X-Client"] == "monitor"
     assert normalize_channel(channel(url="https://example.invalid/other"))["config"]["headers"] == {}
+
+
+@pytest.mark.parametrize("targets", [
+    [channel(url="https://example.invalid"), channel(channel_id="two", url="https://example.invalid/")],
+    [channel("dingtalk", "one", webhook_url="https://example.invalid/h?token=x&sign=a", secret="aa"),
+     channel("dingtalk", "two", webhook_url="https://example.invalid/h?timestamp=1&token=x", secret="bb")],
+])
+def test_deduplicate_effective_destinations(targets):
+    with pytest.raises(ValueError, match="目的地重复"):
+        normalize_push_config({"channels": targets})
+
+
+def test_unsigned_query_parameters_are_preserved():
+    targets = [channel("dingtalk", key, webhook_url=f"https://example.invalid/h?sign={key}")
+               for key in ("one", "two")]
+    assert len(normalize_push_config({"channels": targets})["channels"]) == 2

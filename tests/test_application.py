@@ -96,3 +96,34 @@ def test_public_event_and_snapshot_are_typed_and_immutable():
     )
     with pytest.raises(FrozenInstanceError):
         snapshot.nickname = "changed"
+
+
+def test_event_data_factory_is_compatible_with_python_311():
+    from dataclasses import fields
+    data = next(f for f in fields(MonitorEvent) if f.name == "data")
+    assert callable(data.default_factory)
+    first, second = MonitorEvent(MonitorEventType.STATUS), MonitorEvent(MonitorEventType.STATUS)
+    assert first.data is not second.data
+    with pytest.raises(TypeError):
+        first.data["event"] = 1
+
+
+def test_legacy_target_migrates_only_for_old_default_config(tmp_path, monkeypatch):
+    import monitor
+    from douyin_monitor.streamer_config import save_config_atomic
+
+    default = tmp_path / "config.json"
+    monkeypatch.setattr(monitor, "DEFAULT_CONFIG", default)
+    monkeypatch.setattr(monitor, "load_monitor_state",
+                        lambda: {"target_url": "https://www.douyin.com/user/old"})
+    default.write_text("{}", encoding="utf-8")
+    assert monitor.load_config(default, persist_migration=False)["streamers"] == []
+    assert default.read_text(encoding="utf-8") == "{}"
+    config = monitor.load_config(default)
+    assert len(config["streamers"]) == 1
+    config["streamers"] = []
+    save_config_atomic(default, config)
+    for path in (default, tmp_path / "custom.json"):
+        loaded = monitor.load_config(path)
+        assert monitor._load_streamer_entries(path, loaded) == []
+        assert monitor.load_config(path)["streamers"] == []

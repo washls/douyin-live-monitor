@@ -17,6 +17,7 @@ from urllib.parse import unquote, urljoin, urlparse, parse_qs
 
 import requests
 from requests.adapters import HTTPAdapter
+from .douyin_evidence import api_success, read_user, room_number, room_state
 from .room_cache import RoomCache
 from .monitor_errors import ProfileAccessError, ProfileDNSError, ProfileLinkError, failure_reason
 
@@ -155,81 +156,10 @@ class _Review:
             self.skipped = min(4, self.skipped + 1)
 
 
-def _room_number(value: Any) -> str:
-    """Keep only positive decimal identifiers, never bools or placeholders."""
-    raw = str(value or "")
-    return raw if re.fullmatch(r"[0-9]{1,32}", raw) and raw.strip("0") else ""
-
-
-def _api_success(data: Any, *, require_code: bool = False) -> bool:
-    if not isinstance(data, dict):
-        return False
-    code = data.get("status_code", None if require_code else 0)
-    return type(code) is int and code == 0
-
-
-def _room_state(value: Any) -> Optional[bool]:
-    if type(value) is int and value in (2, 3, 4):
-        return value == 2
-    return None
-
-
-def _user_state(user: dict, room: dict, *, webcast: bool = False) -> Optional[bool]:
-    """Accept explicit flags only. Missing, malformed or conflicting evidence abstains."""
-    states = set()
-    if "live_status" in user:
-        value = user["live_status"]
-        if type(value) not in (str, int) or str(value) not in ("0", "1"):
-            return None
-        states.add(str(value) == "1")
-    for key in ("is_living", "living", "on_live"):
-        if key in user:
-            value = str(user[key]).lower()
-            if value not in ("0", "1", "false", "true"):
-                return None
-            states.add(value in ("1", "true"))
-    if "status" in room:
-        states.add(_room_state(room["status"]))
-    elif webcast and not states and "status" in user:
-        states.add(_room_state(user["status"]))
-    return states.pop() if len(states) == 1 else None
-
-
-def _read_user(result: Dict[str, Any], user: Any, sec_uid: str, *,
-               page_room: Any = None, webcast: bool = False) -> None:
-    """Bind status and metadata to the requested profile, even when status is absent."""
-    if not isinstance(user, dict) or not user:
-        return
-    room = (user.get("room") or user.get("live_room") or user.get("room_data")
-            or page_room or {})
-    # The profile API often serializes room_data separately from the user.
-    if isinstance(room, str) and room == user.get("room_data"):
-        try:
-            room = json.loads(room)
-        except (ValueError, RecursionError):
-            room = {}
-    if not isinstance(room, dict):
-        room = {}
-    for identity in (user, room.get("owner"), room.get("anchor")):
-        if isinstance(identity, dict) and identity.get("sec_uid", sec_uid) != sec_uid:
-            return
-    result["nickname"] = str(user.get("nickname") or "")
-    result["title"] = str(room.get("title") or room.get("room_title") or "")
-    result["room_id"] = _room_number(
-        room.get("room_id") or room.get("id_str") or room.get("rid")
-        or user.get("room_id") or user.get("room_id_str")
-    )
-    owner = room.get("owner")
-    owner_web = owner.get("web_rid") if isinstance(owner, dict) else None
-    web_rid = _room_number(user.get("web_rid") or room.get("web_rid") or owner_web)
-    if web_rid:
-        result["web_rid"] = web_rid
-    result["status_fields"] = [k for k in ("live_status", "is_living", "living", "on_live") if k in user]
-    if "status" in room or (webcast and "status" in user):
-        result["status_fields"].append("status")
-    state = _user_state(user, room, webcast=webcast)
-    result["determined"] = state is not None
-    result["is_live"] = state is True
+def _rate_limit_seconds(response) -> int:
+    retry = response.headers.get("Retry-After", "")
+    valid = retry.isascii() and retry.isdecimal() and len(retry) < 8
+    return min(3600, max(60, int(retry))) if valid else 60
 
 
 def _page_is_trusted(html: str, final_url: str, sec_uid: str) -> bool:
@@ -257,7 +187,7 @@ def _read_page_user(result: Dict[str, Any], html: str, sec_uid: str) -> None:
         raw = match.group(1)
         data = json.loads(unquote(raw) if pattern is _RE_RENDER_DATA else raw)
         for root in data if isinstance(data, list) else [data]:
-            if not _api_success(root):
+            if not api_success(root):
                 continue
             props = root.get("props")
             page = None
@@ -276,11 +206,11 @@ def _read_page_user(result: Dict[str, Any], html: str, sec_uid: str) -> None:
                 if not isinstance(user, dict) or not user:
                     continue
                 room = root.get("room") or root.get("live_room") or root.get("roomInfo")
-                _read_user(result, user, sec_uid, page_room=room)
+                read_user(result, user, sec_uid, page_room=room)
                 if result["is_live"] and not result["room_id"]:
                     reflow = _RE_ROOM_ID_REFLOW.search(html)
                     if reflow:
-                        result["room_id"] = _room_number(reflow[1])
+                        result["room_id"] = room_number(reflow[1])
                 return
 
 
@@ -627,7 +557,19 @@ class DouyinClient:
                     timeout=15,
                     allow_redirects=False,
                 )
-                if getattr(resp, "is_redirect", False) is not True:
+                code = resp.status_code
+                if code == 429:
+                    raise ProfileAccessError("抖音请求频率受限", "rate_limited", _rate_limit_seconds(resp))
+                if code in (401, 403, 412):
+                    raise ProfileAccessError("抖音暂时限制访问分享链接", "restricted")
+                if code >= 500 or code == 408:
+                    raise ProfileAccessError("抖音分享链接服务暂时不可用", "network")
+                if not resp.is_redirect:
+                    # A canonical profile may reject HEAD despite having a valid identity.
+                    if not self.extract_sec_uid(final_url) and urlparse(final_url).hostname != "live.douyin.com":
+                        if code in (404, 410):
+                            raise ProfileLinkError("抖音分享链接无效或已过期")
+                        raise ProfileAccessError("抖音分享链接暂未返回主播地址", "parse")
                     break
                 if redirect_count >= _MAX_REDIRECTS:
                     raise ValueError("抖音链接重定向次数过多")
@@ -713,9 +655,7 @@ class DouyinClient:
                 code = response.status_code
                 self._last_http = (code, None)
                 if code == 429:
-                    retry = response.headers.get("Retry-After", "")
-                    valid = retry.isascii() and retry.isdecimal() and len(retry) < 8
-                    cooldown = min(3600, max(60, int(retry))) if valid else 60
+                    cooldown = _rate_limit_seconds(response)
                     raise ProfileAccessError("抖音请求频率受限，稍后重试", "rate_limited", cooldown)
                 if code in {401, 403, 412}:
                     raise ProfileAccessError("抖音暂时限制匿名访问", "restricted")
@@ -834,8 +774,8 @@ class DouyinClient:
             if resp.status_code == 200:
                 data = resp.json()
                 self._dump_debug("ies_api_response", data, is_json=True)
-                if _api_success(data, require_code=True):
-                    _read_user(result, data.get("user_info") or data.get("user"), sec_uid)
+                if api_success(data, require_code=True):
+                    read_user(result, data.get("user_info") or data.get("user"), sec_uid)
         except requests.RequestException as exc:
             result["error"] = failure_reason(exc)
         except (ValueError, TypeError, RecursionError):
@@ -873,9 +813,7 @@ class DouyinClient:
                 result["error"] = "profile_api_status_error"
                 if resp.status_code == 429:
                     result["error_kind"] = "rate_limited"
-                    retry = resp.headers.get("Retry-After", "")
-                    valid = retry.isascii() and retry.isdecimal() and len(retry) < 8
-                    result["cooldown"] = min(3600, max(60, int(retry))) if valid else 60
+                    result["cooldown"] = _rate_limit_seconds(resp)
                 elif resp.status_code in (301, 302, 303, 307, 308, 401, 403, 412):
                     result["error_kind"] = "restricted"
                 return result
@@ -891,7 +829,7 @@ class DouyinClient:
                 return result
 
             self._dump_debug("api_response", data, is_json=True)
-            if not _api_success(data, require_code=True):
+            if not api_success(data, require_code=True):
                 result["error"] = "profile_api_status_error"
                 return result
             user_data = data.get("user")
@@ -901,7 +839,7 @@ class DouyinClient:
             if user_data.get("sec_uid") != sec_uid:
                 result["error"] = "profile_identity_unconfirmed"
                 return result
-            _read_user(result, user_data, sec_uid)
+            read_user(result, user_data, sec_uid)
             # A missing flag, room number or empty room never proves offline.
             if "live_status" not in user_data or not result["determined"]:
                 result["determined"] = result["is_live"] = False
@@ -973,8 +911,8 @@ class DouyinClient:
             if resp.status_code == 200:
                 data = resp.json()
                 self._dump_debug("webcast_api_response", data, is_json=True)
-                if _api_success(data):
-                    _read_user(result, data.get("data") or data.get("user"), sec_uid, webcast=True)
+                if api_success(data):
+                    read_user(result, data.get("data") or data.get("user"), sec_uid, webcast=True)
         except requests.RequestException as exc:
             result["error"] = failure_reason(exc)
         except (ValueError, TypeError, RecursionError):
@@ -987,7 +925,7 @@ class DouyinClient:
         """Check only the requested web room's structured state and internal ID."""
         result = {"is_live": False, "room_id": "", "web_rid": web_rid,
                   "title": "", "nickname": "", "method": "room_page", "determined": False}
-        if not _room_number(web_rid):
+        if not room_number(web_rid):
             return result
         try:
             html = self._get_live_room_page(f"https://live.douyin.com/{web_rid}")
@@ -1011,10 +949,10 @@ class DouyinClient:
                 return result
             if isinstance(anchor, dict):
                 result["nickname"] = str(anchor.get("nickname") or "")
-            result["room_id"] = _room_number(room.get("id_str") or room.get("id") or info.get("roomId"))
+            result["room_id"] = room_number(room.get("id_str") or room.get("id") or info.get("roomId"))
             result["title"] = str(room.get("title") or "")
             result["status_fields"] = ["room.status"] if "status" in room else []
-            state = _room_state(room.get("status"))
+            state = room_state(room.get("status"))
             result["determined"] = state is not None
             result["is_live"] = state is True
         except (requests.RequestException, ProfileAccessError) as exc:
@@ -1068,7 +1006,7 @@ class DouyinClient:
                 return result
             data = resp.json()
             self._dump_debug("webcast_info_by_user", data, is_json=True)
-            if not _api_success(data):
+            if not api_success(data):
                 return result
             body = data.get("data", data)
             if not isinstance(body, dict):
@@ -1083,15 +1021,15 @@ class DouyinClient:
             owner = room.get("owner") or body.get("owner") or body.get("user")
             if isinstance(owner, dict):
                 result["nickname"] = str(owner.get("nickname") or "")
-            result["room_id"] = _room_number(
+            result["room_id"] = room_number(
                 room.get("room_id") or room.get("id_str") or body.get("room_id") or body.get("id_str")
             )
-            web_rid = _room_number(room.get("web_rid") or body.get("web_rid"))
+            web_rid = room_number(room.get("web_rid") or body.get("web_rid"))
             if web_rid:
                 result["web_rid"] = web_rid
             result["title"] = str(room.get("title") or "")
             result["status_fields"] = ["status"] if "status" in room or "status" in body else []
-            state = _room_state(room.get("status", body.get("status")))
+            state = room_state(room.get("status", body.get("status")))
             result["determined"] = state is not None
             result["is_live"] = state is True
         except requests.RequestException as exc:
@@ -1332,7 +1270,7 @@ class DouyinClient:
         else:
             profile = primary("api", self.check_live_by_api, sec_uid)
             reliable.append(profile)
-            candidate = _room_number(profile.result.get("web_rid"))
+            candidate = room_number(profile.result.get("web_rid"))
             if candidate and candidate != web_rid:
                 # A live profile can notify immediately. Verify its hint next poll
                 # before writing it to disk. Never retry a rejected room this round.
