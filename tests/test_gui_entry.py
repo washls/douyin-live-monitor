@@ -224,3 +224,13 @@ def test_windows_tray_dependencies_are_declared():
 
     assert 'pystray==0.19.5; sys_platform == "win32"' in requirements
     assert 'Pillow>=11.3.0; sys_platform == "win32"' in requirements
+
+
+def test_gui_module_guard_precedes_launch_with_config(monkeypatch, tmp_path):
+    monkeypatch.setattr(sys, "argv", ["gui_app.py", "--config", str(tmp_path / "config.json")])
+    acquire = Mock(return_value=(None, "gui"))
+    monkeypatch.setattr(gui_entry.WindowsInstanceGuard, "acquire_gui", acquire)
+    monkeypatch.setattr(gui_app, "run_gui", Mock(side_effect=AssertionError))
+    monkeypatch.setattr(monitor, "main", Mock(side_effect=AssertionError))
+    gui_entry.main(force_gui=True)
+    acquire.assert_called_once()

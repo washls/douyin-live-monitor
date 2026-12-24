@@ -9,7 +9,7 @@
     <a href="docs/development.md">从源码运行</a> ·
     <a href="https://github.com/washls/douyin-live-monitor/releases">更新记录</a>
   </p>
-  <p>v1.9.3 · PolyForm NC 1.0.0 · 仅限非商业用途</p>
+  <p>源码 v1.9.4 · PolyForm NC 1.0.0 · 仅限非商业用途</p>
 </div>
 
 <p align="center">
@@ -20,7 +20,7 @@
 
 ## 快速开始
 
-1. **运行程序**　下载并双击 [douyin-monitor-v1.9.3.exe](https://github.com/washls/douyin-live-monitor/releases/download/v1.9.3/douyin-monitor-v1.9.3.exe)，无需安装 Python。
+1. **运行程序**　下载并双击 Windows 正式版 [douyin-monitor-v1.9.3.exe](https://github.com/washls/douyin-live-monitor/releases/download/v1.9.3/douyin-monitor-v1.9.3.exe)，无需安装 Python。
 2. **添加主播**　点击「新增主播」，粘贴[主播链接](#支持的平台与链接)。程序会自动识别平台，确认无误后点击「保存主播」。
 3. **设置提醒（可选）**　在「推送设置」中点击「新增渠道」，按[渠道说明](docs/usage.md#配置接收渠道)填写信息，点击「确定」后[测试并保存](#选择推送渠道)。跳过这一步也能查看直播状态。
 4. **开始监控**　点击右上角的「开始监控」，在「运行状态」中查看各主播的检测结果。
@@ -57,10 +57,16 @@
 - **下播**　确认下播后发送通知。抖音需要连续两轮确认离线，网络错误或访问受限不会触发下播通知。
 - **检测异常**　异常持续满 15 分钟时提醒一次，恢复后再通知一次。
 
+## v1.9.4 源码更新
+
+本次修复了抖音主播重新开播时可能重复提醒的问题。分享短链遇到临时错误会自动重试，保存设置时也会检查配置是否被其他程序改过，避免覆盖新内容。
+
+Windows 正式版仍为 v1.9.3。要提前使用这些修复，可以[从源码运行](docs/development.md#从源码运行)，也可以[自行构建](docs/development.md#构建与测试) `douyin-monitor-v1.9.4.exe`。
+
 ## 详细文档
 
 - **日常使用**　[推送配置](docs/usage.md#多渠道推送) · [通知规则](docs/usage.md#通知规则) · [托盘与自启](docs/usage.md#使用任务栏托盘和开机自启)
-- **排查问题**　[常见问题](docs/troubleshooting.md#常见问题) · [检测方式](docs/troubleshooting.md#检测方式) · [回退说明](docs/troubleshooting.md#版本回退) · [上一版 v1.9.2](https://github.com/washls/douyin-live-monitor/releases/tag/v1.9.2)
+- **排查问题**　[常见问题](docs/troubleshooting.md#常见问题) · [检测方式](docs/troubleshooting.md#检测方式) · [回退说明](docs/troubleshooting.md#版本回退) · [正式版 v1.9.3](https://github.com/washls/douyin-live-monitor/releases/tag/v1.9.3)
 - **源码运行**　[Windows、Linux 和 macOS 使用说明](docs/development.md)（Python 3.9+） · [配置示例](config.example.json) · [构建与测试](docs/development.md#构建与测试)
 
 [反馈问题](https://github.com/washls/douyin-live-monitor/issues)前请先移除日志和截图中的个人信息、密钥及推送地址。请勿上传 `config.json` 或其备份。

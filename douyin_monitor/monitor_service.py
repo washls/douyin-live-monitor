@@ -7,7 +7,7 @@ import sys
 import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, List, Mapping, Optional
 
 from .monitor_types import (
@@ -18,7 +18,7 @@ from .monitor_types import (
 )
 from .streamer_logging import run_with_streamer_context, streamer_log_context
 from .monitor_errors import ProfileLinkError, failure_reason, retry_delay, transient_network_error
-from .platform_clients import MIN_CHECK_INTERVALS, platform_name
+from .platform_clients import MIN_CHECK_INTERVALS, platform_name, public_watch_url
 from .notifier import MultiChannelNotifier
 
 
@@ -230,6 +230,7 @@ class MonitorService:
                     handled.add(streamer_id)
                     try:
                         preparation = self._preparation(future.result())
+                        self._apply_platform_cooldown(streamer_id, preparation)
                         if self._stop_event.is_set() or self._runtime[streamer_id]["stopped_by_user"]:
                             self._close_candidate(streamer_id, candidates[streamer_id])
                             continue
@@ -362,6 +363,7 @@ class MonitorService:
             self._start_fault(streamer_id, failure_reason(exc))
             self._queue_fault_alert(streamer_id, "suspended")
             return 0.0
+        self._apply_platform_cooldown(streamer_id, prepared)
         if cancelled:
             self._close_candidate(streamer_id, worker)
             return 0.0
@@ -414,7 +416,7 @@ class MonitorService:
             "reason": fault["reason"],
             "duration": max(0, int(time.monotonic() - fault["started"])),
             "platform": runtime["platform"],
-            "live_url": runtime["live_url"] or runtime["url"],
+            "live_url": public_watch_url(runtime["live_url"] or runtime["url"], runtime["platform"]),
         }
 
     def _discard_alerts(self, streamer_id: str) -> None:
@@ -504,6 +506,17 @@ class MonitorService:
             self._alert_future = Future()
             self._alert_future.set_result((False, False))
         self._alert_future.add_done_callback(lambda _future: self._wake_event.set())
+
+    def _check_startup_notification(self) -> None:
+        if (not self.startup_notify or self._startup_sent or not self._workers
+                or self._stop_event.is_set() or self._notification_executor is None):
+            return
+        with self._lock:
+            active = {key for key, value in self._runtime.items() if not value["stopped_by_user"]}
+            if not active.issubset(self._initial_attempts) or active.isdisjoint(self._workers):
+                return
+        self._notification_executor.submit(self._send_startup_notification)
+        self._startup_sent = True
 
     def _send_startup_notification(self) -> None:
         if not self.startup_notify or not self._workers or self._stop_event.is_set():
@@ -684,8 +697,9 @@ class MonitorService:
     def run(self) -> bool:
         """Run all prepared workers until stopped or all are suspended."""
         self.running = True
-        self._stopped_emitted = False
-        self._stop_event.clear()
+        if self._stop_event.is_set():
+            self.running = False
+            return True
         self._wake_event.clear()
         if self.enable_console_stop:
             self._start_stop_listener()
@@ -714,15 +728,12 @@ class MonitorService:
                 f"监控已启动，共 {len(worker_ids)} 个主播；"
                 "输入 q 后回车可终止并退出，也可按 Ctrl+C。"
             )
-            while self.running:
+            while self.running and not self._stop_event.is_set():
                 self._collect_finished()
                 if not self.running:
                     break
                 self._check_fault_notifications()
-                if not self._startup_sent and len(self._initial_attempts) == len(self.streamers):
-                    self._startup_sent = True
-                    if self.startup_notify and self._workers:
-                        self._notification_executor.submit(self._send_startup_notification)
+                self._check_startup_notification()
                 self._submit_due_checks()
                 if not self._has_runnable_workers():
                     if self._pending_alerts or self._alert_future is not None:
@@ -796,12 +807,10 @@ class MonitorService:
             future.add_done_callback(lambda _future: self._wake_event.set())
 
     def _collect_finished(self) -> None:
-        collected = False
         for future, streamer_id in list(self._futures.items()):
             if not future.done():
                 continue
             del self._futures[future]
-            collected = True
             if future in self._preparation_futures:
                 self._preparation_futures.remove(future)
                 delay = self._collect_preparation(streamer_id, future)
@@ -816,8 +825,7 @@ class MonitorService:
             except Exception as exc:
                 delay = self._record_error(streamer_id, exc)
             self._next_due[streamer_id] = time.monotonic() + delay
-        if collected:
-            self._check_daily_intimacy_reminder()
+        self._check_daily_intimacy_reminder()
 
     def _record_success(self, streamer_id: str, result: Mapping[str, Any]) -> Optional[float]:
         if result.get("pending_offline"):
@@ -1012,6 +1020,15 @@ class MonitorService:
         if not due_times:
             return min(1.0, float(self.check_interval))
         timeout = min(due_times) - time.monotonic()
+        if self.enable_daily_intimacy_reminder and any(
+            runtime["platform"] == "douyin" and runtime["status"] == "live"
+            for runtime in self._runtime.values()
+        ):
+            now = datetime.now()
+            boundary = now.replace(hour=23, minute=57, second=0, microsecond=0)
+            if now >= boundary:
+                boundary = now.replace(second=0, microsecond=0) + timedelta(minutes=1)
+            timeout = min(timeout, (boundary - now).total_seconds())
         return max(0.05, min(timeout, float(self.check_interval)))
 
     def stop(self) -> None:

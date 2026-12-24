@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
+from io import BytesIO
 import sys
 from pathlib import Path
 from typing import Any, Optional
@@ -35,3 +37,11 @@ def load_app_icon(
         resampling = getattr(image_module, "Resampling", image_module)
         image = image.resize((size, size), resampling.LANCZOS)
     return image
+
+
+@lru_cache(maxsize=1)
+def window_icon_png() -> bytes:
+    """Cache pixels, never Tk resources tied to a specific interpreter."""
+    with load_app_icon(size=128) as icon, BytesIO() as output:
+        icon.save(output, format="PNG")
+        return output.getvalue()

@@ -131,6 +131,17 @@ def validate_platform_url(url: str, platform: Optional[str] = None) -> str:
     return parsed.geturl()
 
 
+def public_watch_url(url: str, platform: str) -> str:
+    """Keep validated public paths only, omitting share tokens and tracking data."""
+    try:
+        parsed = _parse_input(url)
+        if parsed.hostname == "v.douyin.com":
+            return ""
+        return validate_platform_url(parsed._replace(query="", params="").geturl(), platform)
+    except ValueError:
+        return ""
+
+
 def _identifier(url: str) -> str:
     return urlparse(url).path.rstrip("/").rsplit("/", 1)[-1]
 
@@ -375,7 +386,10 @@ class BilibiliAdapter(_PublicClient):
         data = self._room(_identifier(clean), deadline)
         room_id = _numeric_id(data["room_id"])
         metadata = self._metadata(room_id, deadline)
-        return self._remember(room_id, metadata["nickname"], f"https://live.bilibili.com/{room_id}")
+        target = self._remember(room_id, metadata["nickname"], f"https://live.bilibili.com/{room_id}")
+        if metadata.get("cooldown"):
+            target["cooldown"] = metadata["cooldown"]
+        return target
 
     def _check(self, url: str, deadline: float) -> dict[str, Any]:
         data = self._room(_identifier(url), deadline)

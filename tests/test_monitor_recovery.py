@@ -507,7 +507,11 @@ def test_platform_preparation_failure_retries_instead_of_suspending(clock, kind)
 @pytest.mark.parametrize("platform", ["douyin", "bilibili", "huya", "douyu", "kuaishou"])
 def test_platform_fault_deadline_and_recovery_keep_watch_link(clock, platform):
     entry = platform_streamer("one", platform)
-    url = entry["url"]
+    url = entry["url"] = {
+        "douyin": "https://live.douyin.com/123", "bilibili": "https://live.bilibili.com/123",
+        "huya": "https://www.huya.com/123", "douyu": "https://www.douyu.com/123",
+        "kuaishou": "https://live.kuaishou.com/u/example",
+    }[platform]
     notifier = AlertNotifier()
     service = MonitorService([entry], PlatformWorker, service_notifier=notifier)
     service.prepare_all()
@@ -566,3 +570,56 @@ def test_worker_error_classification_reaches_scheduler_and_preserves_other_tasks
         assert snapshot["consecutive_unknowns"] == 1 and snapshot["next_retry"]
         assert not notifier.events
     service.close()
+
+
+def test_new_stream_without_initial_room_id_does_not_replay_notification():
+    client, notifier = Mock(), Mock(delivery_unknown=True)
+    notifier.send_live_notification.return_value = False
+    client.check_live.side_effect = [
+        {"is_live": live, "room_id": room, "session_id": room, "nickname": "sample"}
+        for live, room in [(True, "101"), (False, ""), (False, ""), (True, ""),
+                           (True, "202"), (True, ""), (True, "202"), (True, "303")]
+    ]
+    worker = monitor.DouyinLiveMonitor({"enable_daily_intimacy_reminder": False},
+                                      "https://www.douyin.com/user/test", client=client, notifier=notifier)
+    try:
+        calls = []
+        for _ in range(8):
+            worker.check_once()
+            calls.append(notifier.send_live_notification.call_count)
+        assert calls == [1, 1, 1, 2, 2, 2, 2, 3]
+        assert worker.state.stream_room_id == "303"
+        assert worker.state.notification_sent
+        notifier.send_stream_end_notification.assert_called_once()
+    finally:
+        worker.close()
+
+
+@pytest.mark.parametrize("code,kind,delay", [
+    (429, "rate_limited", 120), (503, "network", 10), (403, "restricted", 60),
+])
+def test_short_link_http_error_is_retryable_and_not_cached(monkeypatch, clock, code, kind, delay):
+    from douyin_monitor.monitor_errors import ProfileAccessError
+    url = "https://v.douyin.com/example/"
+    target = "https://www.douyin.com/user/example"
+    entry = dict(streamer("one"), url=url)
+    service = MonitorService([entry], FakeWorker, check_interval=10)
+    client = DouyinClient()
+    monkeypatch.setattr(client, "_validate_redirect_target", lambda value: value)
+    client.session.head = Mock(side_effect=[
+        Mock(status_code=code, is_redirect=False, headers={"Retry-After": "120"}),
+        Mock(status_code=302, is_redirect=True, headers={"Location": target}),
+        Mock(status_code=200, is_redirect=False),
+    ])
+    try:
+        with pytest.raises(ProfileAccessError) as error:
+            client.resolve_short_link(url)
+        assert error.value.error_kind == kind
+        assert service._collect_preparation("one", failed_future(error.value)) == delay
+        assert not service.snapshot()[0].suspended
+        assert client.resolve_short_link(url) == target
+        assert client.resolve_short_link(url) == target
+        assert client.session.head.call_count == 3
+    finally:
+        client.close()
+        service.close()

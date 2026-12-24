@@ -15,11 +15,12 @@ from contextvars import copy_context
 from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Sequence
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import urlencode, urlsplit, urlunsplit
 from uuid import uuid4
 
 import requests
 
+from .push_config import destination_query
 from .serverchan import parse_target
 
 logger = logging.getLogger(__name__)
@@ -336,8 +337,7 @@ class DingTalkChannel(PushChannel):
                 hmac.new(secret.encode(), f"{timestamp}\n{secret}".encode(), hashlib.sha256).digest()
             ).decode()
             parts = urlsplit(url)
-            query = [(key, value) for key, value in parse_qsl(parts.query, keep_blank_values=True)
-                     if key not in {"timestamp", "sign"}]
+            query = destination_query(parts.query, signed_dingtalk=True)
             query.extend((("timestamp", timestamp), ("sign", signature)))
             url = urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
         return url, body, {}

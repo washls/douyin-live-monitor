@@ -724,3 +724,84 @@ def test_compact_platform_column_has_room_for_the_experimental_label(app):
     required = body_font.measure(text) + app._px(12)
     assert int(app.streamer_tree.column("platform", "width")) >= required
     assert app.streamer_tree.cget("xscrollcommand")
+
+
+@pytest.mark.parametrize("action", ["start", "push", "settings", "add"])
+def test_stale_config_cannot_overwrite_external_edit(app, action):
+    updated = deepcopy(app.config)
+    updated["streamers"] = [{"id": "external", "url": "https://www.douyin.com/user/sample",
+                              "enabled": False, "label": "sample", "platform": "douyin"}]
+    save_config_atomic(app.config_path, updated)
+    if action == "start":
+        assert not app._save_startup_drafts()
+    elif action == "push":
+        assert not app._save_push_settings()
+    elif action == "settings":
+        assert not app._save_settings(include_system=False)
+    else:
+        app.streamer_url_var.set("https://www.douyin.com/user/new")
+        app._save_streamer()
+    gui_app.messagebox.showerror.assert_called_once()
+    assert json.loads(app.config_path.read_text(encoding="utf-8")) == updated
+
+
+@pytest.mark.parametrize("action", ["add", "edit", "remove"])
+def test_failed_streamer_change_cannot_leak_into_next_save(app, monkeypatch, action):
+    entry = gui_app.add_streamer(app.config, "https://www.douyin.com/user/old", "old")
+    save_config_atomic(app.config_path, app.config)
+    before = deepcopy(app.config["streamers"])
+    app.entries = list(app.config["streamers"])
+    app.selected_streamer_id = "" if action == "add" else entry["id"]
+    app.streamer_url_var.set("https://www.douyin.com/user/new")
+    with monkeypatch.context() as patcher:
+        save = Mock(side_effect=PermissionError("busy"))
+        patcher.setattr(gui_app, "save_config_atomic", save)
+        if action == "remove":
+            app._remove_selected_streamer()
+        else:
+            app._save_streamer()
+        save.assert_called_once()
+    assert app._save_push_settings()
+    assert app.config["streamers"] == before == app.entries
+    assert json.loads(app.config_path.read_text(encoding="utf-8"))["streamers"] == before
+
+
+def test_channel_editor_warns_on_http_without_echoing_secrets(app):
+    app._open_channel_editor()
+    dialog = app.channel_editor
+    combo = next(item for item in descendants(dialog) if isinstance(item, gui_app.ttk.Combobox))
+    combo.set("通用 Webhook")
+    combo.event_generate("<<ComboboxSelected>>")
+    url = next(item for item in descendants(dialog)
+               if isinstance(item, gui_app.ttk.Entry) and item.cget("show") == "●")
+
+    def labels():
+        return " ".join(str(item.cget("text")) for item in descendants(dialog)
+                        if isinstance(item, gui_app.ttk.Label) and item.winfo_manager())
+
+    url.insert(0, "http://example.invalid/PRIVATE")
+    assert "HTTP 明文" in labels() and "PRIVATE" not in labels()
+    url.insert(4, "s")
+    assert "HTTP 明文" not in labels()
+
+
+def test_icon_reads_png_without_tk_file_lookup(tk_runtime, monkeypatch):
+    real = tk.PhotoImage
+
+    def from_memory(**options):
+        assert "file" not in options
+        return real(**options)
+
+    monkeypatch.setattr(tk, "PhotoImage", from_memory)
+    instance = MonitorGui.__new__(MonitorGui)
+    instance.root = tk_runtime
+    icon = instance._create_app_icon()
+    assert icon.tk is tk_runtime.tk and icon.width() > 1
+
+
+@pytest.mark.parametrize("exc", [tk.TclError("decoder unavailable"), FileNotFoundError()])
+def test_icon_failure_allows_window_setup(app, monkeypatch, exc):
+    monkeypatch.setattr(app, "_create_app_icon", Mock(side_effect=exc))
+    app._configure_window()
+    assert app.root.winfo_exists()
+    assert app._app_icon is None

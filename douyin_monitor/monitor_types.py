@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from enum import Enum
 from types import MappingProxyType
 from typing import Any, Mapping
@@ -40,6 +40,7 @@ class WorkerPreparation:
     platform: str = "douyin"
     target_id: str = ""
     url: str = ""
+    cooldown: float = 0.0
 
     @property
     def identity(self) -> tuple[str, str]:
@@ -90,7 +91,7 @@ class StreamerSnapshot:
 class MonitorEvent:
     type: MonitorEventType
     streamer_id: str = ""
-    data: Mapping[str, Any] = MappingProxyType({})
+    data: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
 
     @classmethod
     def create(

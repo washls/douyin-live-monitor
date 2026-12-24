@@ -27,12 +27,14 @@ from douyin_monitor.monitor_service import (
     MonitorCheckCancelled,
     MonitorService,
 )
+from douyin_monitor.monitor_state import MonitorState
 from douyin_monitor.monitor_types import StreamerStatus, WorkerPreparation
 from douyin_monitor.monitor_errors import ProfileLinkError, retry_delay
 from douyin_monitor.notifier import MultiChannelNotifier, ServerChanNotifier
 from douyin_monitor.push_config import CHANNEL_TYPES, has_push_targets, normalize_push_config
 from douyin_monitor.serverchan import input_config, needs_legacy_uid
 from douyin_monitor.streamer_config import (
+    ConfigSnapshot,
     add_streamer,
     enabled_streamers,
     ensure_private_config_permissions,
@@ -58,7 +60,7 @@ def _get_runtime_dir() -> Path:
 
 
 # ===== Constants =====
-APP_VERSION = "1.9.3"
+APP_VERSION = "1.9.4"
 BASE_DIR = _get_runtime_dir()
 DEFAULT_CONFIG = BASE_DIR / "config.json"
 LOG_FILE = BASE_DIR / "monitor.log"
@@ -141,198 +143,26 @@ def _echo(level: int, msg: str) -> None:
     """Log at *level* (→ file always, → console only if WARNING+)."""
     logger.log(level, msg)
 
-# ===== State Management =====
-
-
-class MonitorState:
-    """Tracks the monitoring state to avoid duplicate notifications.
-
-    Notification behavior:
-      - First detection of going live → push immediately.
-      - While still live → push every N seconds (repeat_notify_interval),
-        up to max_repeat_notifications times.
-      - New stream (different room_id) → reset and treat as new "went_live".
-    """
-
-    UNKNOWN = "unknown"
-    OFFLINE = "offline"
-    LIVE = "live"
-
-    def __init__(self, clock: Optional[Callable[[], float]] = None):
-        self._clock = clock or (lambda: time.time())
-        self.status = self.UNKNOWN
-        self.last_live_start: Optional[float] = None
-        self.last_status_change: float = self._clock()
-        self.streamer_nickname: str = ""
-        self.stream_room_id: str = ""
-        self.stream_session_id: str = ""
-        self.stream_live_url: str = ""
-        self.stream_title: str = ""
-        self.notification_sent: bool = False
-        # Repeat notification tracking (while still live)
-        self.repeat_notify_count: int = 0
-        self.last_repeat_notify_time: float = 0.0
-        self.max_repeat_notifications: int = 3
-        self.repeat_notify_interval: int = 600  # 10 minutes in seconds
-        # Daily intimacy reminder tracking
-        self._daily_reminder_minutes_sent: set = set()  # e.g. {57, 58, 59}
-        self._daily_reminder_date: str = ""  # track date to reset on new day
-
-    def transition(self, is_live: bool, info: Dict[str, Any]) -> str:
-        """
-        Update state based on current live status.
-        Returns 'went_live', 'went_offline', 'still_live', or 'no_change'.
-        """
-        nickname = info.get("nickname", self.streamer_nickname)
-        room_id = info.get("room_id", "")
-        title = info.get("title", "")
-        session_id = str(info.get("session_id") or "")
-        platform = info.get("platform", "douyin")
-
-        if is_live:
-            # Snapshot old room_id BEFORE updating, so we can detect new streams
-            old_room_id = self.stream_room_id
-            old_session_id = self.stream_session_id
-
-            if nickname:
-                self.streamer_nickname = nickname
-            if room_id:
-                self.stream_room_id = room_id
-            if title:
-                self.stream_title = title
-            if session_id:
-                self.stream_session_id = session_id
-            if info.get("live_url"):
-                self.stream_live_url = info["live_url"]
-
-            if self.status == self.LIVE:
-                # Still live — but reset if stream changed (new room = new stream)
-                new_session = bool(session_id and old_session_id and session_id != old_session_id)
-                new_room = bool(platform == "douyin" and room_id and old_room_id and room_id != old_room_id)
-                if new_session or new_room:
-                    logger.info("检测到新直播间 (可能是新一轮直播)")
-                    self.notification_sent = False
-                    self.repeat_notify_count = 0
-                    self.last_repeat_notify_time = 0.0
-                    self.last_live_start = self._clock()
-                    self.last_status_change = self._clock()
-                    return "went_live"
-
-                # Still live, same room — check for repeat notification
-                return "still_live"
-
-            # Transition: OFFLINE/UNKNOWN -> LIVE
-            logger.info(f"状态变更: {self.status} -> LIVE")
-            self.status = self.LIVE
-            self.last_live_start = self._clock()
-            self.last_status_change = self._clock()
-            self.notification_sent = False
-            self.repeat_notify_count = 0
-            self.last_repeat_notify_time = 0.0
-            self.stream_session_id = session_id
-            return "went_live"
-
-        else:
-            if self.status != self.LIVE:
-                # Still offline
-                if self.status == self.UNKNOWN:
-                    self.status = self.OFFLINE
-                # Update nickname cache
-                if nickname:
-                    self.streamer_nickname = nickname
-                return "no_change"
-
-            # Transition: LIVE -> OFFLINE
-            duration = self._format_duration()
-            logger.info(
-                f"状态变更: LIVE -> OFFLINE (直播时长: {duration})"
-            )
-            self.status = self.OFFLINE
-            self.stream_session_id = ""
-            self.last_status_change = self._clock()
-            return "went_offline"
-
-    def _format_duration(self) -> str:
-        """Format the current live duration as a human-readable string."""
-        if not self.last_live_start:
-            return ""
-        secs = int(self._clock() - self.last_live_start)
-        hours, remainder = divmod(secs, 3600)
-        mins, secs = divmod(remainder, 60)
-        parts = []
-        if hours:
-            parts.append(f"{hours}小时")
-        if mins:
-            parts.append(f"{mins}分钟")
-        parts.append(f"{secs}秒")
-        return "".join(parts)
-
-    def should_notify_first_live(self) -> bool:
-        """Check if we should send the FIRST live notification.
-
-        Always sends on first detection; no cooldown.
-        """
-        return not self.notification_sent
-
-    def mark_first_notification_sent(self) -> None:
-        """Commit the first-live attempt so the event is never replayed."""
-        self.notification_sent = True
-        self.last_repeat_notify_time = self._clock()
-
-    def should_notify_repeat(self) -> bool:
-        """Check if we should send a REPEAT notification while still live.
-
-        Returns True every `repeat_notify_interval` seconds,
-        up to `max_repeat_notifications` times.
-        """
-        if self.status != self.LIVE or not self.notification_sent:
-            return False
-        if self.repeat_notify_count >= self.max_repeat_notifications:
-            return False
-        if self._clock() - self.last_repeat_notify_time < self.repeat_notify_interval:
-            return False
-        self.repeat_notify_count += 1
-        self.last_repeat_notify_time = self._clock()
-        logger.info(
-            f"重复推送 ({self.repeat_notify_count}/"
-            f"{self.max_repeat_notifications})"
-        )
-        return True
-
-    def get_summary(self) -> str:
-        """Get a human-readable status summary."""
-        status_icons = {
-            self.UNKNOWN: "[?]",
-            self.OFFLINE: "[O]",
-            self.LIVE: "[LIVE]",
-        }
-        icon = status_icons.get(self.status, "[?]")
-        nickname = self.streamer_nickname or "未知博主"
-        return f"{icon} [{self.status.upper()}] {nickname}"
-
-
 # ===== Configuration =====
 
 
 def load_config(config_path: Path, *, persist_migration: bool = True) -> Dict[str, Any]:
     """Load configuration from JSON file. Create default if not exists."""
-    if not config_path.exists():
-        logger.info(f"配置文件不存在，将创建默认配置: {config_path}")
-        config = _default_config()
-        if persist_migration:
-            try:
-                save_config_atomic(config_path, config)
-            except OSError as e:
-                logger.warning(f"创建配置文件失败: {e}")
-        return config
-
-    with open(config_path, "r", encoding="utf-8") as f:
-        config = json.load(f)
-
-    normalized = normalize_app_config(config)
+    try:
+        original = config_path.read_bytes()
+    except FileNotFoundError:
+        original = None
+    raw = json.loads(original.decode("utf-8")) if original is not None else {}
     if not persist_migration:
-        return normalized
-    if normalized != config:
+        return ConfigSnapshot(normalize_app_config(raw), original)
+    if isinstance(raw, dict) and "streamers" not in raw and config_path.resolve() == DEFAULT_CONFIG.resolve():
+        # Only the old default config owns monitor_state.json. Persist the list
+        # (even an empty one) in the same transaction as all other migrations.
+        config = ConfigSnapshot(raw, original)
+        _load_streamer_entries(config_path, config)
+        return config
+    normalized = ConfigSnapshot(normalize_app_config(raw), original)
+    if normalized != raw:
         save_config_atomic(config_path, normalized)
     else:
         ensure_private_config_permissions(config_path)
@@ -355,19 +185,6 @@ def _default_config() -> Dict[str, Any]:
         "close_action": "exit",
         "streamers": [],
     }
-
-
-def _pause_if_frozen() -> None:
-    """Pause before exit when running as a frozen PyInstaller exe.
-
-    This keeps the console window open so the user can read any error
-    messages before the window disappears.
-    """
-    if getattr(sys, 'frozen', False):
-        try:
-            input("按 Enter 键退出...")
-        except (EOFError, KeyboardInterrupt):
-            pass
 
 
 def _create_notifier(config: Dict[str, Any]) -> ServerChanNotifier:
@@ -431,8 +248,10 @@ def load_monitor_state() -> Dict[str, Any]:
         try:
             with open(STATE_FILE, "r", encoding="utf-8") as f:
                 state = json.load(f)
-            return state
-        except (json.JSONDecodeError, KeyError):
+            if isinstance(state, dict):
+                return state
+            logger.warning("旧版状态格式无效，已跳过迁移")
+        except (OSError, ValueError):
             logger.warning("状态文件损坏，将重新创建")
     return {}
 
@@ -455,7 +274,7 @@ def save_monitor_state(target_url: str, nickname: str = "") -> None:
 # ===== Interactive Target URL Prompt =====
 
 
-def prompt_target_url() -> str:
+def prompt_target_url(*, use_previous: bool = True) -> str:
     """
     Prompt the user to choose which streamer to monitor.
 
@@ -466,7 +285,7 @@ def prompt_target_url() -> str:
     Returns:
         The target URL to monitor.
     """
-    prev_state = load_monitor_state()
+    prev_state = load_monitor_state() if use_previous else {}
     prev_url = prev_state.get("target_url", "")
     prev_nick = prev_state.get("nickname", "")
     prev_time = prev_state.get("last_monitored_at", "")
@@ -647,6 +466,7 @@ class DouyinLiveMonitor:
                     sec_uid=str(prepared.get("target_id") or "") if self.platform == "douyin" else "",
                     nickname=self.state.streamer_nickname,
                     url=self.target_url,
+                    cooldown=prepared.get("cooldown", 0.0),
                     status=StreamerStatus(self.state.status),
                 )
             sec_uid = self._resolve_sec_uid() or ""
@@ -1161,6 +981,11 @@ def main():
     )
 
     args = parser.parse_args()
+    for name in ("config", "test_channel", "add_streamer", "remove_streamer",
+                 "enable_streamer", "disable_streamer", "diagnose_douyin"):
+        value = getattr(args, name)
+        if value is not None and not value.strip():
+            parser.error(f"--{name.replace('_', '-')} 的值不能为空")
     if args.label and not args.add_streamer:
         parser.error("--label 只能与 --add-streamer 一起使用")
     if args.yes and not args.remove_streamer:
@@ -1233,22 +1058,28 @@ def main():
         try:
             config = load_config(config_path)
             entries = load_streamer_entries(
-                config_path, config, load_monitor_state()
+                config_path, config, {}
             )
             if _handle_streamer_command(args, config_path, config, entries):
                 return
         except (OSError, json.JSONDecodeError, ValueError) as exc:
             logger.error(f"配置处理失败: {exc}")
-            _pause_if_frozen()
             sys.exit(2)
 
         if not has_push_targets(config):
             logger.warning("当前不发送推送；可在 GUI 的推送设置页或配置文件中设置接收渠道")
 
         if not entries:
-            target_url = prompt_target_url()
-            entry = add_streamer(config, target_url)
-            save_config_atomic(config_path, config)
+            if args.once or sys.stdin is None or not sys.stdin.isatty():
+                logger.error("没有配置主播，请先使用 --add-streamer 添加主播")
+                sys.exit(1)
+            try:
+                target_url = prompt_target_url(use_previous=False)
+                entry = add_streamer(config, target_url)
+                save_config_atomic(config_path, config)
+            except (OSError, ValueError) as exc:
+                logger.error("无法保存主播: %s", exc)
+                sys.exit(2)
             entries = list(config["streamers"])
             print(f"已保存主播: {entry['id']}  {entry['url']}")
 
@@ -1257,7 +1088,6 @@ def main():
             logger.error(
                 "没有已启用的主播，请使用 --enable-streamer ID 启用任务"
             )
-            _pause_if_frozen()
             sys.exit(1)
 
         try:
@@ -1270,7 +1100,6 @@ def main():
             )
         except (TypeError, ValueError) as exc:
             logger.error(f"监控参数无效: {exc}")
-            _pause_if_frozen()
             sys.exit(2)
 
         def signal_handler(sig, frame):
@@ -1297,13 +1126,9 @@ def main():
         except Exception as e:
             service.stop()
             logger.error(f"程序异常: {e}", exc_info=True)
-            _pause_if_frozen()
             sys.exit(1)
         finally:
             service.close()
-
-        # Normal exit - pause for frozen exe so user can see output
-        _pause_if_frozen()
     finally:
         if instance_guard is not None:
             instance_guard.close()

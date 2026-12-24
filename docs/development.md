@@ -56,11 +56,13 @@ python monitor.py --version
 
 命令行持续监控时，输入 `q` 并回车或按 `Ctrl+C` 可以停止全部任务。指定主播停止功能目前在 GUI 中提供。
 
-给 EXE 传入上述命令行参数时会进入命令行模式。例如：
+`--once` 检测结束后直接退出，不等待按键。未配置主播、没有已启用的主播或任一启用主播未取得结果时，退出码非零。
+
+给 EXE 传入上述参数时会进入命令行模式。下面使用当前源码构建的文件名，运行正式版时请换成实际下载的文件名。
 
 ```powershell
-Start-Process -FilePath .\douyin-monitor-v1.9.3.exe -ArgumentList '--once' -NoNewWindow -Wait
-Start-Process -FilePath .\douyin-monitor-v1.9.3.exe -ArgumentList '--list-streamers' -NoNewWindow -Wait
+Start-Process -FilePath .\douyin-monitor-v1.9.4.exe -ArgumentList '--once' -NoNewWindow -Wait
+Start-Process -FilePath .\douyin-monitor-v1.9.4.exe -ArgumentList '--list-streamers' -NoNewWindow -Wait
 ```
 
 正式 EXE 使用 Windows GUI 子系统，PowerShell 直接执行时不会自动等待。使用上面的 `Start-Process` 写法可以让命令行输出留在当前终端，并等待任务结束后再返回提示符。
@@ -68,12 +70,13 @@ Start-Process -FilePath .\douyin-monitor-v1.9.3.exe -ArgumentList '--list-stream
 ## 构建与测试
 
 ```bash
+python -m pip install -r requirements-dev.txt
 python -m pytest -q
 python -m ruff check .
 python -m PyInstaller --clean --noconfirm douyin-monitor.spec
 ```
 
-开发与 CI 依赖固定在 `requirements-dev.txt`。Windows CI 会在 Python 3.9 和 3.12 上运行测试、覆盖率报告、Ruff 和编译检查，并在 Python 3.12 上验证 PyInstaller 构建；覆盖率当前仅报告，不设置全局阈值。
+Windows CI 会在 Python 3.9、3.11 和 3.12 上运行测试、生成覆盖率报告、执行 Ruff 和编译检查，并在 Python 3.12 上验证 PyInstaller 构建。覆盖率当前仅报告，不设置全局阈值。
 
 正式 Windows EXE 使用 `douyin-monitor.spec` 构建。发布前应同时验证 GUI 双击启动、命令行参数、版本输出和关键监控流程。
 

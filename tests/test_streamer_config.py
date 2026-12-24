@@ -273,3 +273,24 @@ def test_explicit_empty_push_list_discards_legacy_keys_without_restoring_a_chann
     assert config["channels"] == []
     assert config["push_mode"] == "selected"
     assert "push_url" not in config
+
+
+def test_config_revision_and_lock_prevent_lost_updates(tmp_path):
+    from monitor import load_config
+    from douyin_monitor.streamer_config import _config_write_lock
+
+    path = tmp_path / "settings.json"
+    first = load_config(path)
+    stale = load_config(path)
+    first["check_interval"] = 65
+    with _config_write_lock(path), pytest.raises(OSError, match="正在保存"):
+        save_config_atomic(path, first)
+    save_config_atomic(path, first)
+    save_config_atomic(path, first)
+    with pytest.raises(ValueError, match="其他程序"):
+        save_config_atomic(path, stale)
+    assert load_config(path)["check_interval"] == 65
+    path.unlink()
+    with pytest.raises(ValueError, match="删除"):
+        save_config_atomic(path, first)
+    assert not path.exists()

@@ -106,6 +106,8 @@ def test_read_only_observation_uses_normal_checks_and_respects_cooldown(monkeypa
 
 def test_once_releases_the_monitor_lock(monkeypatch):
     prepare_cli(monkeypatch, ["--once"])
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr("builtins.input", Mock(side_effect=AssertionError("unexpected pause")))
     guard = Mock()
     service = Mock()
     service.check_all_once.return_value = {
@@ -159,3 +161,29 @@ def test_configuration_commands_do_not_acquire_the_monitor_lock(monkeypatch, cap
     monitor.main()
 
     assert "测试主播" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("option", [
+    "--test-channel", "--add-streamer", "--remove-streamer", "--enable-streamer",
+    "--disable-streamer", "--config", "--diagnose-douyin",
+])
+def test_explicit_empty_option_never_enters_monitor(monkeypatch, option):
+    prepare_cli(monkeypatch, [option, ""])
+    forbidden = Mock(side_effect=AssertionError("unexpected action"))
+    monkeypatch.setattr(windows_integration.WindowsInstanceGuard, "acquire_monitor", forbidden)
+    monkeypatch.setattr(monitor, "load_config", forbidden)
+    with pytest.raises(SystemExit) as caught:
+        monitor.main()
+    assert caught.value.code == 2
+    forbidden.assert_not_called()
+
+
+def test_once_empty_config_exits_without_reading_input(monkeypatch):
+    prepare_cli(monkeypatch, ["--once"])["streamers"] = []
+    guard = Mock()
+    monkeypatch.setattr(windows_integration.WindowsInstanceGuard, "acquire_monitor", lambda: guard)
+    monkeypatch.setattr("builtins.input", Mock(side_effect=AssertionError("unexpected prompt")))
+    with pytest.raises(SystemExit) as caught:
+        monitor.main()
+    assert caught.value.code == 1
+    guard.close.assert_called_once()

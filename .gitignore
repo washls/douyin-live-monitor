@@ -16,6 +16,7 @@ debug_dumps/
 *.egg-info/
 .eggs/
 .*.tmp
+.*.lock
 
 # Logs
 *.log

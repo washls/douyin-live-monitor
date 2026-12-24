@@ -39,6 +39,7 @@ def load_streamer_entries(
     legacy_state: Mapping[str, Any],
 ) -> list[dict[str, Any]]:
     """Normalize configured streamers and migrate the legacy target once."""
+    legacy_schema = "streamers" not in config
     normalized_config = normalize_app_config(config)
     config_changed = normalized_config != config
     config.clear()
@@ -46,7 +47,7 @@ def load_streamer_entries(
     entries, changed = normalize_streamers(config)
     changed = changed or config_changed
     migrated = False
-    if not entries and legacy_state.get("target_url"):
+    if legacy_schema and legacy_state.get("target_url"):
         try:
             migrated = migrate_legacy_streamer(config, legacy_state)
             entries, normalized = normalize_streamers(config)

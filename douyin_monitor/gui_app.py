@@ -10,7 +10,6 @@ import sys
 import threading
 import tkinter as tk
 import webbrowser
-import uuid
 from copy import deepcopy
 from ctypes import wintypes
 from pathlib import Path
@@ -19,7 +18,7 @@ from tkinter.scrolledtext import ScrolledText
 from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Union
 
 import monitor
-from .app_icon import get_app_icon_path
+from .app_icon import window_icon_png
 from .application import (
     create_monitor_service,
     create_notifier,
@@ -29,9 +28,8 @@ from .monitor_service import MonitorService
 from .notifier import ServerChanNotifier
 from .platform_clients import infer_platform, platform_name, validate_platform_url
 from .project_info import PROJECT_REPOSITORY_URL, PROJECT_SOURCE_NOTICE
-from .serverchan import MIGRATION_URL, input_config, needs_legacy_uid
+from .channel_editor import configure_channel_editor
 from .push_config import (
-    CHANNEL_FIELDS,
     CHANNEL_TYPES,
     has_push_targets,
     normalize_channel,
@@ -309,7 +307,7 @@ class MonitorGui:
         self.tray_factory = tray_factory
         self.config = monitor.load_config(self.config_path)
         self.entries = load_streamer_entries(
-            self.config_path, self.config, monitor.load_monitor_state()
+            self.config_path, self.config, {}
         )
         self.service: Optional[MonitorService] = None
         self.service_thread: Optional[threading.Thread] = None
@@ -365,8 +363,12 @@ class MonitorGui:
         self.root.geometry(f"{initial['width']}x{initial['height']}")
         self.root.minsize(initial["min_width"], initial["min_height"])
         self.root.configure(background=COLORS["canvas"])
-        self._app_icon = self._create_app_icon()
-        self.root.iconphoto(True, self._app_icon)
+        try:
+            self._app_icon = self._create_app_icon()
+            self.root.iconphoto(True, self._app_icon)
+        except (OSError, tk.TclError):
+            self._app_icon = None
+            logging.getLogger(__name__).warning("窗口图标加载失败，使用系统默认图标")
         if IS_WINDOWS:
             if not self.root.winfo_viewable():
                 self._window_paint_alpha = self.root.attributes("-alpha")
@@ -504,7 +506,7 @@ class MonitorGui:
 
     def _create_app_icon(self) -> tk.PhotoImage:
         """Load the shared application artwork for Tk windows and taskbar."""
-        return tk.PhotoImage(master=self.root, file=str(get_app_icon_path()))
+        return tk.PhotoImage(master=self.root, data=window_icon_png(), format="png")
 
     def _configure_fonts(self) -> None:
         default_font = tkfont.nametofont("TkDefaultFont", root=self.root)
@@ -1481,132 +1483,14 @@ class MonitorGui:
         window.transient(self.root)
         window.configure(background=COLORS["surface"])
         window.geometry(f"{self._px(600)}x{min(self._px(520), get_work_area(self.root)[3])}")
-        variables: Dict[str, tk.StringVar] = {}
-        fields: Dict[str, Mapping[str, Any]] = {}
-        entries: Dict[str, ttk.Entry] = {}
-        type_var = tk.StringVar(master=self.root, value=CHANNEL_TYPES[channel["type"]] if channel else CHANNEL_TYPES["serverchan"])
-        name_var = tk.StringVar(master=self.root, value=channel["name"] if channel else "")
-        reveal_var = tk.BooleanVar(master=self.root, value=False)
 
-        def close() -> None:
-            variables.clear()
+        def on_close() -> None:
             self.channel_editor = None
-            window.destroy()
 
-        def build(form: ttk.Frame) -> None:
-            form.grid_columnconfigure(1, weight=1)
-            ttk.Label(form, text="渠道类型").grid(row=0, column=0, sticky="w", pady=self._px(7))
-            type_combo = ttk.Combobox(form, values=tuple(CHANNEL_TYPES.values()), textvariable=type_var, state="readonly")
-            type_combo.grid(row=0, column=1, sticky="ew", padx=self._px(10))
-            ttk.Label(form, text="渠道名称").grid(row=1, column=0, sticky="w", pady=self._px(7))
-            ttk.Entry(form, textvariable=name_var).grid(row=1, column=1, sticky="ew", padx=self._px(10))
-            dynamic = ttk.Frame(form, style="Surface.TFrame")
-            dynamic.grid(row=2, column=0, columnspan=2, sticky="ew")
-            dynamic.grid_columnconfigure(1, weight=1)
-
-            def render_fields(_event: Any = None) -> None:
-                for child in dynamic.winfo_children():
-                    child.destroy()
-                variables.clear()
-                fields.clear()
-                entries.clear()
-                provider = next(key for key, label in CHANNEL_TYPES.items() if label == type_var.get())
-                config = channel["config"] if channel and channel["type"] == provider else {}
-
-                def add_field(row, field, value):
-                    key = field["key"]
-                    if field.get("kind") == "json":
-                        value = json.dumps(value, ensure_ascii=False)
-                    variable = tk.StringVar(master=self.root, value=str(value))
-                    variables[key] = variable
-                    fields[key] = field
-                    label = ttk.Label(dynamic, text=field["label"])
-                    label.grid(row=row, column=0, sticky="w", pady=self._px(7))
-                    entry = ttk.Entry(dynamic, textvariable=variable, show="●" if field["secret"] and not reveal_var.get() else "")
-                    entry.grid(row=row, column=1, sticky="ew", padx=self._px(10), pady=self._px(7))
-                    entries[key] = entry
-                    return label
-
-                if provider != "serverchan":
-                    for row, field in enumerate(CHANNEL_FIELDS[provider]):
-                        add_field(row, field, config.get(field["key"], field["default"]))
-                    return
-
-                _, key_field, uid_field = CHANNEL_FIELDS[provider]
-                initial = config.get("push_url") or config.get("sendkey", "")
-                add_field(0, {**key_field, "label": "SendKey 或链接"}, initial)
-                uid_label = None
-
-                def update_uid(*_args):
-                    nonlocal uid_label
-                    value = variables["sendkey"].get()
-                    if needs_legacy_uid(value):
-                        if uid_label is None:
-                            uid_label = add_field(1, uid_field, config.get("uid", "") if value == initial else "")
-                    elif uid_label is not None:
-                        uid_label.destroy()
-                        uid_label = None
-                        entries.pop("uid").destroy()
-                        variables.pop("uid")
-                        fields.pop("uid")
-
-                variables["sendkey"].trace_add("write", update_uid)
-                update_uid()
-                ttk.Label(
-                    dynamic, style="Muted.TLabel", wraplength=self._px(475), justify=tk.LEFT,
-                    text="Max 用户粘贴 scx- 开头的 SendKey 即可。\n旧版用户在 Max 开启接管后，可继续使用原密钥或完整推送链接。",
-                ).grid(row=2, column=0, columnspan=2, sticky="w", pady=self._px(6))
-
-                def open_migration():
-                    try:
-                        if webbrowser.open_new_tab(MIGRATION_URL):
-                            return
-                    except (OSError, webbrowser.Error):
-                        pass
-                    messagebox.showinfo("旧版迁移", f"请在浏览器中打开 {MIGRATION_URL}", parent=window)
-
-                ttk.Button(dynamic, text="打开官方迁移页面", command=open_migration).grid(
-                    row=3, column=0, columnspan=2, sticky="w", pady=self._px(4),
-                )
-
-            def reveal() -> None:
-                for key, entry in entries.items():
-                    entry.configure(show="●" if fields[key]["secret"] and not reveal_var.get() else "")
-
-            def save() -> None:
-                try:
-                    provider = next(key for key, label in CHANNEL_TYPES.items() if label == type_var.get())
-                    config = {key: value.get() for key, value in variables.items()}
-                    if provider == "serverchan":
-                        config = input_config(config["sendkey"], config.get("uid", ""))
-                    for key, field in fields.items():
-                        if field.get("kind") == "json":
-                            try:
-                                config[key] = json.loads(config[key])
-                            except (ValueError, TypeError):
-                                raise ValueError("自定义请求头必须是 JSON 对象") from None
-                    self._upsert_push_channel({
-                        "id": channel["id"] if channel else uuid.uuid4().hex,
-                        "name": name_var.get(), "type": provider, "config": config,
-                    })
-                except ValueError as exc:
-                    messagebox.showerror("无法保存渠道", str(exc), parent=window)
-                    return
-                close()
-
-            type_combo.bind("<<ComboboxSelected>>", render_fields)
-            render_fields()
-            ttk.Checkbutton(form, text="显示凭据", variable=reveal_var, command=reveal).grid(row=3, column=1, sticky="w", pady=self._px(8))
-            buttons = ttk.Frame(form, style="Surface.TFrame")
-            buttons.grid(row=4, column=0, columnspan=2, sticky="e", pady=self._px(10))
-            ttk.Button(buttons, text="取消", style="Primary.TButton", width=10, command=close).grid(row=0, column=0, padx=self._px(8))
-            ttk.Button(buttons, text="确定", style="Primary.TButton", width=10, command=save).grid(row=0, column=1)
-
-        self._build_scrollable_form(window, build, padding=self._px(16))
-        window.protocol("WM_DELETE_WINDOW", close)
-        window.bind("<Escape>", lambda _event: close())
-        window.grab_set()
-        window.focus_set()
+        configure_channel_editor(
+            window, channel, px=self._px, build_scrollable_form=self._build_scrollable_form,
+            on_save=self._upsert_push_channel, on_close=on_close, warning_color=COLORS["warning"],
+        )
 
     def _upsert_push_channel(self, values: Mapping[str, Any]) -> None:
         if self._push_busy():
@@ -1651,8 +1535,7 @@ class MonitorGui:
         except (OSError, ValueError) as exc:
             messagebox.showerror("无法保存推送设置", str(exc), parent=self.root)
             return False
-        self.config.clear()
-        self.config.update(candidate)
+        self.config = candidate
         self.push_test_result_var.set("推送设置已保存。")
         return True
 
@@ -1671,8 +1554,7 @@ class MonitorGui:
         except (OSError, ValueError) as exc:
             messagebox.showerror("无法开始监控", str(exc), parent=self.root)
             return False
-        self.config.clear()
-        self.config.update(candidate)
+        self.config = candidate
         return True
 
     def _load_settings_into_form(self) -> None:
@@ -1718,7 +1600,7 @@ class MonitorGui:
     ) -> bool:
         if getattr(self, "testing_push", False):
             return False
-        previous_config = dict(self.config)
+        candidate = deepcopy(self.config)
         previous_autostart = None
         registry_touched = False
         try:
@@ -1745,11 +1627,9 @@ class MonitorGui:
                 previous_autostart = get_autostart_snapshot()
                 registry_touched = True
                 set_autostart_enabled(self.autostart_var.get(), self.config_path)
-            self.config.update(normalized)
-            save_config_atomic(self.config_path, self.config)
+            candidate.update(normalized)
+            save_config_atomic(self.config_path, candidate)
         except (OSError, ValueError) as exc:
-            self.config.clear()
-            self.config.update(previous_config)
             rollback_error = ""
             if IS_WINDOWS and registry_touched:
                 try:
@@ -1762,6 +1642,7 @@ class MonitorGui:
                     "无法恢复自启设置", rollback_error.strip(), parent=self.root
                 )
             return False
+        self.config = candidate
         if show_success:
             if self.monitoring_ui_active:
                 messagebox.showinfo(
@@ -2114,10 +1995,11 @@ class MonitorGui:
 
     def _save_streamer(self) -> None:
         try:
+            candidate = deepcopy(self.config)
             url = validate_platform_url(self.streamer_url_var.get())
             if self.selected_streamer_id:
                 entry = update_streamer(
-                    self.config,
+                    candidate,
                     self.selected_streamer_id,
                     url,
                     label=self.streamer_label_var.get(),
@@ -2125,15 +2007,16 @@ class MonitorGui:
                 )
             else:
                 entry = add_streamer(
-                    self.config,
+                    candidate,
                     url,
                     label=self.streamer_label_var.get(),
                 )
                 entry["enabled"] = self.streamer_enabled_var.get()
-            save_config_atomic(self.config_path, self.config)
+            save_config_atomic(self.config_path, candidate)
         except (OSError, ValueError) as exc:
             messagebox.showerror("无法保存主播", str(exc), parent=self.root)
             return
+        self.config = candidate
         self.entries = list(self.config["streamers"])
         self.selected_streamer_id = entry["id"]
         self.streamer_id_var.set(entry["id"])
@@ -2158,11 +2041,13 @@ class MonitorGui:
         ):
             return
         try:
-            remove_streamer(self.config, entry["id"])
-            save_config_atomic(self.config_path, self.config)
+            candidate = deepcopy(self.config)
+            remove_streamer(candidate, entry["id"])
+            save_config_atomic(self.config_path, candidate)
         except (OSError, ValueError) as exc:
             messagebox.showerror("无法删除主播", str(exc), parent=self.root)
             return
+        self.config = candidate
         self.entries = list(self.config["streamers"])
         self.runtime_by_id.pop(entry["id"], None)
         self.selected_streamer_id = ""
@@ -2617,4 +2502,6 @@ def run_gui(
 
 
 if __name__ == "__main__":
-    run_gui()
+    from gui_entry import main
+
+    main(force_gui=True)
