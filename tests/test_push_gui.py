@@ -1043,3 +1043,11 @@ def test_tab_and_filter_focus_use_a_highlight_instead_of_text_outlines(app):
     for name in ("TNotebook.Tab", "Filter.TRadiobutton", "TButton", "TCheckbutton"):
         assert ".focus" not in str(style.layout(name))
     assert app.notebook.cget("takefocus") != "0"
+
+
+def test_rounded_button_corners_keep_the_parent_background(app):
+    style = gui_app.ttk.Style(app.root)
+    background = style.lookup("TFrame", "background")
+    for name in ("Primary.TButton", "Stop.TButton", "TButton", "Filter.TRadiobutton"):
+        for state in ((), ("active",), ("active", "focus", "pressed"), ("focus",), ("disabled",)):
+            assert style.lookup(name, "background", state) == background, (name, state)

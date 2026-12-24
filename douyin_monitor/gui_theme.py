@@ -168,7 +168,9 @@ def configure_theme(root, px, fonts, compact):
         ]})])
         style.configure(name, foreground=text, anchor="center", width=0,
                         padding=(px(10 if compact or is_filter else 14) + inset, px(5 if compact else 7) + inset))
-        style.map(name, foreground=[("disabled", "#8492a4"), ("selected", accent if is_filter else text)])
+        # The images draw state feedback. Keep clam's rectangular fills out of their transparent corners.
+        style.map(name, background=[("", white)],
+                  foreground=[("disabled", "#8492a4"), ("selected", accent if is_filter else text)])
     style.layout("TNotebook", [("Notebook.client", {"sticky": "nsew"})])
     style.configure("TNotebook", tabmargins=(px(7), 0, 0, 0), borderwidth=0, background=white)
     tab = element("Page", [("", white, white), ("selected focus", "#f0f5ff", accent),
