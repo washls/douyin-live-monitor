@@ -88,7 +88,7 @@ class Overview:
         self.tree.grid(row=1, column=0, sticky="ns")
         self.tree.tag_configure("stripe", background="#f8fafd")
         self.vertical = AutoScrollbar(parent, orient=tk.VERTICAL, command=self.tree.yview)
-        self.vertical.grid(row=1, column=1, sticky="ns")
+        self.vertical.mount(row=1, column=1)
         self.tree.configure(yscrollcommand=self.vertical.set)
         self.tree.bind("<Return>", self.open_log)
 

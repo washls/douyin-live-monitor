@@ -340,7 +340,6 @@ class MonitorGui:
         self._refresh_streamer_views()
         self._load_settings_into_form()
         self._set_global_status("stopped", "监控未启动")
-        self.notebook.bind("<<NotebookTabChanged>>", self._sync_status_detail, add="+")
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self._start_tray()
         self.root.after(200, self._drain_events)
@@ -576,7 +575,10 @@ class MonitorGui:
             status_box, textvariable=self.global_detail_var, style="Muted.TLabel",
             wraplength=px(204 if self.compact_layout else 300),
         )
-        self.status_detail.grid(row=0, column=2, padx=(px(12), 0))
+        if self.work_area[2] < self.display_scale * 760:
+            self.status_detail.grid(row=1, column=0, columnspan=2, sticky="e")
+        else:
+            self.status_detail.grid(row=0, column=2, padx=(px(12), 0))
         self.start_button = ttk.Button(
             header, text="开始监控", style="Primary.TButton",
             command=self._start_monitoring, width=9,
@@ -684,11 +686,11 @@ class MonitorGui:
         sidebar_scroll = AutoScrollbar(
             parent, orient=tk.VERTICAL, command=self.streamer_tree.yview
         )
-        sidebar_scroll.grid(row=1, column=1, sticky="ns")
+        sidebar_scroll.mount(row=1, column=1)
         sidebar_horizontal_scroll = AutoScrollbar(
             parent, orient=tk.HORIZONTAL, command=self.streamer_tree.xview
         )
-        sidebar_horizontal_scroll.grid(row=2, column=0, sticky="ew")
+        sidebar_horizontal_scroll.mount(row=2, column=0)
         self.streamer_tree.configure(
             yscrollcommand=sidebar_scroll.set,
             xscrollcommand=sidebar_horizontal_scroll.set,
@@ -742,6 +744,7 @@ class MonitorGui:
         self.notebook = ttk.Notebook(parent)
         self.notebook.grid(row=1, column=0, sticky="nsew", padx=0)
         self.notebook.enable_traversal()
+        self.notebook.bind("<ButtonPress-1>", self._focus_clicked_tab, add="+")
         pages = []
         for label in ("运行状态", "主播详情", "监控设置", "推送设置"):
             page = ttk.Frame(self.notebook)
@@ -766,6 +769,12 @@ class MonitorGui:
         self.settings_canvas = self._build_scrollable_form(settings, self._build_settings_tab, padding=gap)
         self.push_canvas = self._build_scrollable_form(push, self._build_push_tab, padding=gap)
         self._refresh_push_channels()
+
+    def _focus_clicked_tab(self, event: tk.Event) -> None:
+        # Before Tk's class binding selects the page, keep focus in the tab
+        # strip so it won't traverse into the page and scroll its first field.
+        if self.notebook.identify(event.x, event.y):
+            self.notebook.focus_set()
 
     def _build_status_tab(self, parent: ttk.Frame) -> None:
         px = self._px
@@ -872,12 +881,12 @@ class MonitorGui:
         )
         canvas.configure(yscrollcommand=scrollbar.set)
         canvas.grid(row=0, column=0, sticky="nsew")
-        scrollbar.grid(row=0, column=1, sticky="ns")
+        scrollbar.mount(row=0, column=1)
 
         inner = ttk.Frame(
             canvas,
             style="Surface.TFrame",
-            padding=padding,
+            padding=(padding, padding, max(0, padding - scrollbar.winfo_reqwidth()), padding),
         )
         inner_window = canvas.create_window(
             (0, 0), window=inner, anchor="nw"
@@ -898,7 +907,7 @@ class MonitorGui:
 
         def reveal_focused_control(event: tk.Event) -> None:
             bounds = canvas.bbox("all")
-            if not bounds or bounds[3] <= canvas.winfo_height():
+            if event.widget is inner or not bounds or bounds[3] <= canvas.winfo_height():
                 return
             y = event.widget.winfo_rooty() - inner.winfo_rooty()
             bottom = y + event.widget.winfo_height()
@@ -1083,9 +1092,9 @@ class MonitorGui:
             )
         self.push_tree.grid(row=0, column=0, sticky="nsew")
         vertical = AutoScrollbar(table, orient=tk.VERTICAL, command=self.push_tree.yview)
-        vertical.grid(row=0, column=1, sticky="ns")
+        vertical.mount(row=0, column=1)
         horizontal = AutoScrollbar(table, orient=tk.HORIZONTAL, command=self.push_tree.xview)
-        horizontal.grid(row=1, column=0, sticky="ew")
+        horizontal.mount(row=1, column=0)
         self.push_tree.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
         self.push_tree.bind("<Button-1>", self._on_push_click)
         self.push_tree.bind("<space>", self._toggle_push_selection)
@@ -1992,7 +2001,10 @@ class MonitorGui:
     def _set_global_status(self, state: str, detail: str) -> None:
         self.global_status_var.set(status_text(state))
         self.global_detail_var.set(detail)
-        self._sync_status_detail()
+        if not detail or detail in {"监控未启动", "监控已停止", "正在停止监控"}:
+            self.status_detail.grid_remove()
+        else:
+            self.status_detail.grid()
         color = {
             "monitoring": COLORS["success"],
             "stopping": COLORS["warning"],
@@ -2002,17 +2014,6 @@ class MonitorGui:
             "suspended": COLORS["warning"],
         }.get(state, COLORS["muted"])
         self.status_dot.configure(fg=color)
-
-    def _sync_status_detail(self, _event=None) -> None:
-        detail = self.global_detail_var.get()
-        redundant = self.global_status_var.get() == "监控中" and self.notebook.index("current") == 0
-        if redundant or detail in {"监控未启动", "监控已停止", "正在停止监控"}:
-            self.status_detail.grid_remove()
-        else:
-            if self.work_area[2] < self.display_scale * 760:
-                self.status_detail.grid(row=1, column=0, columnspan=2, sticky="e")
-            else:
-                self.status_detail.grid()
 
     def _test_push(self, single: bool = False) -> None:
         if self._push_busy() or self.channel_editor is not None:

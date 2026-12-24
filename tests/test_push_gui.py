@@ -971,3 +971,75 @@ def test_monitoring_without_live_stream_and_repeated_tray_commands(app):
     assert app.stop_selected_button.instate(["disabled"])
     app._handle_event({"type": "service_finished", "success": True})
     assert app.global_status_var.get() == "已停止"
+
+
+def click_notebook_tab(app, index):
+    notebook = app.notebook
+    y = app._px(12)
+    x = next(
+        x for x in range(0, notebook.winfo_width(), app._px(4))
+        if notebook.identify(x, y) and notebook.index(f"@{x},{y}") == index
+    )
+    notebook.event_generate("<ButtonPress-1>", x=x, y=y)
+    notebook.event_generate("<ButtonRelease-1>", x=x, y=y)
+    app.root.update()
+    assert notebook.index("current") == index
+
+
+@pytest.mark.parametrize("app", [
+    ((1603, 1040), 1.5), ((1366, 728), 2.0),
+], indirect=True)
+def test_tab_click_preserves_header_and_page_geometry(app):
+    populate_overview(app)
+    app._set_running_ui(True)
+    app._set_global_status("monitoring", "2 个任务运行，1 个直播中")
+    app.show_window()
+    app.root.deiconify()
+    app.root.focus_force()
+    app.root.update()
+
+    def geometry():
+        return tuple(w.winfo_geometry() for w in (app.notebook, app.start_button, app.status_dot.master))
+
+    initial = geometry()
+    for index, canvas in ((1, app.detail_canvas), (2, app.settings_canvas), (3, app.push_canvas)):
+        widths = []
+        canvas.bind("<Configure>", lambda e: widths.append(e.width), add="+")
+        click_notebook_tab(app, index)
+        assert geometry() == initial
+        assert len(set(widths)) <= 1
+        assert canvas.yview()[0] == 0
+    click_notebook_tab(app, 0)
+    assert geometry() == initial
+
+
+@pytest.mark.parametrize("app", [((1366, 728), 2.0)], indirect=True)
+def test_clicking_tabs_preserves_scroll_and_keyboard_navigation(app):
+    app.show_window()
+    app.root.deiconify()
+    app.root.update()
+    app.start_button.focus_force()
+    click_notebook_tab(app, 2)
+    assert app.root.focus_get() == app.notebook
+    assert app.settings_canvas.yview()[0] == 0
+    app.settings_canvas.yview_moveto(1)
+    app.root.update()
+    scrolled = app.settings_canvas.yview()
+    assert scrolled[0] > 0
+    click_notebook_tab(app, 3)
+    app.push_mode_buttons[0].focus_force()
+    click_notebook_tab(app, 2)
+    assert app.settings_canvas.yview() == scrolled
+    app.notebook.event_generate("<KeyPress-Right>")
+    app.root.update()
+    assert app.notebook.index("current") == 3
+    app.notebook.event_generate("<Control-Tab>")
+    app.root.update()
+    assert app.notebook.index("current") == 0
+
+
+def test_tab_and_filter_focus_use_a_highlight_instead_of_text_outlines(app):
+    style = gui_app.ttk.Style(app.root)
+    for name in ("TNotebook.Tab", "Filter.TRadiobutton", "TButton", "TCheckbutton"):
+        assert ".focus" not in str(style.layout(name))
+    assert app.notebook.cget("takefocus") != "0"

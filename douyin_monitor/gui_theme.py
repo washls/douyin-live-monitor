@@ -24,9 +24,19 @@ COLORS = {
 class AutoScrollbar(ttk.Scrollbar):
     """Keep scrollbars keyboard- and wheel-compatible without an empty track."""
 
+    def mount(self, *, row: int, column: int) -> None:
+        """Reserve the gutter before Tk measures the first page of content."""
+        vertical = str(self.cget("orient")) == "vertical"
+        if vertical:
+            self.master.grid_columnconfigure(column, minsize=self.winfo_reqwidth())
+        else:
+            self.master.grid_rowconfigure(row, minsize=self.winfo_reqheight())
+        self.grid(row=row, column=column, sticky="ns" if vertical else "ew")
+
     def set(self, first, last):
         if float(first) <= 0 and float(last) >= 1:
-            self.grid_remove()
+            if self.winfo_manager():
+                self.grid_remove()
         elif not self.winfo_manager():
             self.grid()
         super().set(first, last)
@@ -85,7 +95,8 @@ def configure_theme(root, px, fonts, compact):
     style.configure("TCheckbutton", indicatormargin=(0, 0, px(6), 0))
     for control in ("TCheckbutton", "TRadiobutton"):
         style.configure(control, indicatorsize=px(15), indicatorbackground=white)
-        style.map(control, background=[("active", white)], foreground=[("disabled", muted), ("active", accent)],
+        style.map(control, background=[("focus", selection), ("active", white)],
+                  foreground=[("disabled", muted), ("active", accent)],
                   indicatorbackground=[("selected", selection)], indicatorforeground=[("selected", accent)])
     for control in ("TEntry", "TCombobox"):
         style.configure(control, padding=(px(8), px(5)), bordercolor=COLORS["outline"],
@@ -121,11 +132,11 @@ def configure_theme(root, px, fonts, compact):
                          ("selected", check_image(True)))
     style.layout("TCheckbutton", [("Checkbutton.padding", {"sticky": "nswe", "children": [
         (key, {"side": "left", "sticky": ""}),
-        ("Checkbutton.focus", {"side": "left", "sticky": "w", "children": [
-            ("Checkbutton.label", {"sticky": "nswe"}),
-        ]}),
+        ("Checkbutton.label", {"side": "left", "sticky": "w"}),
     ]})])
-    style.configure("TCheckbutton", padding=(0, px(3)))
+    # Keep the one-pixel inset previously supplied by Tk's dotted focus element.
+    inset = 1
+    style.configure("TCheckbutton", padding=(inset, px(3) + inset))
 
     def element(name, states, tab=False):
         images = [_tile(root, px, fill, edge, tab=tab) for _, fill, edge in states]
@@ -143,35 +154,33 @@ def configure_theme(root, px, fonts, compact):
         ("Filter.TRadiobutton", muted, white, canvas, selection, white),
     ):
         is_filter = name == "Filter.TRadiobutton"
-        states = [("", normal, edge), ("disabled", canvas, line)]
+        states = [("", normal, edge), ("disabled", canvas, line), ("pressed", pressed, pressed)]
         if is_filter:
             states += [("focus", selection, accent), ("selected", selection, selection)]
-        states += [("pressed", pressed, pressed), ("active", hover, hover if is_filter else edge)]
+        else:
+            states += [("focus", hover, accent)]
+        states += [("active", hover, hover if is_filter else edge)]
         base = element("Control", states)
         style.layout(name, [(base, {"sticky": "nsew", "children": [
             ("Button.padding", {"sticky": "nsew", "children": [
-                ("Button.focus", {"sticky": "nsew", "children": [
-                    ("Button.label", {"sticky": "nsew"}),
-                ]}),
+                ("Button.label", {"sticky": "nsew"}),
             ]}),
         ]})])
         style.configure(name, foreground=text, anchor="center", width=0,
-                        padding=(px(10 if compact or is_filter else 14), px(5 if compact else 7)),
-                        focuscolor=white if text == white else accent)
+                        padding=(px(10 if compact or is_filter else 14) + inset, px(5 if compact else 7) + inset))
         style.map(name, foreground=[("disabled", "#8492a4"), ("selected", accent if is_filter else text)])
     style.layout("TNotebook", [("Notebook.client", {"sticky": "nsew"})])
     style.configure("TNotebook", tabmargins=(px(7), 0, 0, 0), borderwidth=0, background=white)
-    tab = element("Page", [("", white, white), ("selected", white, accent),
+    tab = element("Page", [("", white, white), ("selected focus", "#f0f5ff", accent),
+                           ("selected", white, accent),
                            ("active", canvas, canvas)], tab=True)
     style.layout("TNotebook.Tab", [(tab, {"sticky": "nsew", "children": [
         ("Notebook.padding", {"sticky": "nsew", "children": [
-            ("Notebook.focus", {"sticky": "nsew", "children": [
-                ("Notebook.label", {"sticky": "nsew"}),
-            ]}),
+            ("Notebook.label", {"sticky": "nsew"}),
         ]}),
     ]})])
     style.configure("TNotebook.Tab", foreground=muted, font=fonts["body"],
-                    padding=(px(19), px(8 if compact else 11)))
+                    padding=(px(19) + inset, px(8 if compact else 11) + inset))
     style.map("TNotebook.Tab", foreground=[("selected", accent), ("active", ink)],
               padding=[], expand=[])
     style.configure("Treeview.Item", padding=(px(11), 0, 0, 0))
