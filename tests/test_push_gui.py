@@ -48,11 +48,9 @@ def test_form_variables_use_the_supplied_tk_interpreter(tk_runtime, monkeypatch)
 
 
 @pytest.fixture
-def app(tmp_path, monkeypatch, tk_runtime, request):
-    root = tk.Toplevel(tk_runtime)
-    root.withdraw()
+def app(tmp_path, monkeypatch, tk_window, request):
+    root = tk_window
     work_size, scale = getattr(request, "param", ((1920, 1040), 1.0))
-    previous_scale = float(root.tk.call("tk", "scaling"))
     root.tk.call("tk", "scaling", 96 / 72 * scale)
     monkeypatch.setattr(gui_app, "get_display_scale", lambda _root: scale)
     monkeypatch.setattr(gui_app, "get_work_area", lambda _root: (0, 0, *work_size))
@@ -73,24 +71,6 @@ def app(tmp_path, monkeypatch, tk_runtime, request):
         yield instance
     finally:
         instance.shutdown_after_mainloop()
-        try:
-            root.destroy()
-        except tk.TclError:
-            pass
-        tk_runtime.tk.call("tk", "scaling", previous_scale)
-
-
-@pytest.fixture(scope="module")
-def tk_runtime():
-    try:
-        root = tk.Tk()
-    except tk.TclError as exc:
-        pytest.skip(f"Tk display unavailable: {exc}")
-    root.withdraw()
-    try:
-        yield root
-    finally:
-        root.destroy()
 
 
 def test_channel_range_is_separate_from_highlight_and_all_preserves_selection(app):
@@ -360,6 +340,11 @@ def test_channel_editor_masks_credentials_and_changes_fields(app):
     reveal = next(item for item in children if isinstance(item, gui_app.ttk.Checkbutton))
     reveal.invoke()
     assert all(item.cget("show") == "" for item in masked)
+    combo.set("PushPlus")
+    combo.event_generate("<<ComboboxSelected>>")
+    assert not reveal.instate(["selected"])
+    token, = [item for item in descendants(dialog) if isinstance(item, gui_app.ttk.Entry) and item.cget("show") == "●"]
+    assert token.get() == "EXAMPLE_TOKEN_a"
     cancel = next(item for item in children if isinstance(item, gui_app.ttk.Button) and item.cget("text") == "取消")
     cancel.invoke()
     assert app.channel_editor is None
@@ -617,10 +602,10 @@ def widget_font(root, widget):
 ], indirect=True)
 def test_body_fonts_stay_ten_points_for_widgets_tables_and_system_fonts(app):
     style = gui_app.ttk.Style(app.root)
-    default_font = tkfont.nametofont("TkDefaultFont", root=app.root)
+    default_font = tkfont.Font(root=app.root, name="TkDefaultFont", exists=True)
     family = default_font.actual("family")
     for name in ("TkDefaultFont", "TkTextFont", "TkMenuFont"):
-        actual = tkfont.nametofont(name, root=app.root).actual()
+        actual = tkfont.Font(root=app.root, name=name, exists=True).actual()
         assert actual["family"] == family
         assert actual["size"] == 10
     for widget in (
@@ -645,7 +630,7 @@ def test_body_fonts_stay_ten_points_for_widgets_tables_and_system_fonts(app):
     ((1920, 1040), 1.5), ((1366, 728), 2.0),
 ], indirect=True)
 def test_label_style_hierarchy_and_project_link_use_the_chosen_font(app):
-    family = tkfont.nametofont("TkDefaultFont", root=app.root).actual("family")
+    family = tkfont.Font(root=app.root, name="TkDefaultFont", exists=True).actual("family")
     for style, size in (
         ("Title.TLabel", 16 if app.compact_layout else 18),
         ("Section.TLabel", 11),
@@ -676,7 +661,7 @@ def test_streamer_log_uses_ten_point_gui_body_font(app):
     app._show_streamer_log("font_log_example")
     text = app.streamer_log_windows["font_log_example"]["text"]
     actual = widget_font(app.root, text).actual()
-    default_font = tkfont.nametofont("TkDefaultFont", root=app.root)
+    default_font = tkfont.Font(root=app.root, name="TkDefaultFont", exists=True)
     assert actual["family"] == default_font.actual("family")
     assert actual["size"] == 10
 
@@ -717,6 +702,7 @@ def test_compact_platform_column_has_room_for_the_experimental_label(app):
     app._refresh_streamer_views()
     app.show_window()
     app.root.deiconify()
+    app.notebook.select(1)
     app.root.update()
     text = app.streamer_tree.set("font_width_example", "platform")
     assert text == "快手（实验）"
@@ -805,3 +791,183 @@ def test_icon_failure_allows_window_setup(app, monkeypatch, exc):
     app._configure_window()
     assert app.root.winfo_exists()
     assert app._app_icon is None
+
+
+def test_channel_double_click_only_edits_the_clicked_data_cell(app, monkeypatch):
+    edit = Mock()
+    monkeypatch.setattr(app, "_open_channel_editor", edit)
+    app.show_window()
+    app.root.deiconify()
+    app.notebook.select(3)
+    app.root.update()
+    tree = app.push_tree
+    tree.selection_set("a")
+    x, y, width, height = tree.bbox("b", "name")
+    x += width // 2
+    y += height // 2
+    for point in ((x, 2), (x, tree.winfo_height() - 3), (10, y)):
+        app._on_push_double_click(Mock(x=point[0], y=point[1]))
+    edit.assert_not_called()
+    app._on_push_double_click(Mock(x=x, y=y))
+    edit.assert_called_once_with(app.push_channels[1])
+    assert tree.selection() == ("b",)
+    assert app.push_selected_ids == ["a"]
+    app._set_running_ui(True)
+    app._on_push_double_click(Mock(x=x, y=y))
+    assert edit.call_count == 1
+
+
+def test_changed_channel_draft_invalidates_feedback_without_erasing_other_results(app):
+    app._display_push_report({
+        "summary": "上次测试完成",
+        "results": [{"channel_id": key, "status": "accepted"} for key in ("a", "b")],
+    })
+    app.push_tree.selection_set("b")
+    app._toggle_push_selection()
+    assert "上次测试完成" not in app.push_test_result_var.get()
+    assert app._save_push_settings()
+    app.push_mode_buttons[0].invoke()
+    assert "已保存" not in app.push_test_result_var.get()
+    app._upsert_push_channel(channel("b", token="EXAMPLE_CHANGED"))
+    assert app.push_tree.set("a", "result") == "服务已接收"
+    assert app.push_tree.set("b", "result") == "尚未测试"
+    assert app._save_push_settings()
+    app._delete_push_channel()
+    assert "已保存" not in app.push_test_result_var.get()
+
+
+def test_push_table_and_actions_fit_default_window_and_reveal_added_channel(app):
+    app.show_window()
+    app.root.geometry("1080x700")
+    app.root.deiconify()
+    app.notebook.select(3)
+    for index in range(4):
+        app._upsert_push_channel(channel(f"added_{index}"))
+    app.root.update()
+    assert app.push_tree.yview() == (0, 1)
+    assert app.push_tree.xview() == (0, 1)
+    assert app.push_canvas.yview() == (0, 1)
+    for control in (app.add_push_button, app.edit_push_button, app.delete_push_button,
+                    app.test_selected_push_button, app.test_push_button, app.save_push_button):
+        assert control.winfo_ismapped()
+        assert control.winfo_rootx() + control.winfo_width() <= (
+            app.push_canvas.winfo_rootx() + app.push_canvas.winfo_width()
+        )
+    app._upsert_push_channel(channel("newest"))
+    app.root.update()
+    assert app.push_tree.bbox("newest")
+    assert app.push_tree.focus() == "newest"
+    assert app._highlighted_channel_id() == "newest"
+    assert app.push_selected_ids == ["a"]
+
+
+@pytest.mark.parametrize("app", [((1366, 728), 2.0)], indirect=True)
+def test_empty_push_table_keeps_add_visible_and_restores_channel_actions(app):
+    app.show_window()
+    app.root.deiconify()
+    app.notebook.select(3)
+    app.root.update()
+    for key in ("a", "b"):
+        app.push_tree.selection_set(key)
+        app._delete_push_channel()
+    app.root.update()
+    assert app.push_empty.winfo_ismapped()
+    assert app.add_push_button.winfo_rooty() + app.add_push_button.winfo_height() <= (
+        app.push_canvas.winfo_rooty() + app.push_canvas.winfo_height()
+    )
+    assert not app.delete_push_button.winfo_ismapped()
+    app._upsert_push_channel(channel("replacement"))
+    app.root.update()
+    assert not app.push_empty.winfo_ismapped()
+    assert app.delete_push_button.winfo_ismapped()
+    assert app.test_selected_push_button.instate(["!disabled"])
+    assert app.test_push_button.instate(["disabled"])
+
+
+def populate_overview(app):
+    app.entries = [
+        {"id": "studio", "label": "南风", "url": "https://www.douyin.com/user/demo", "platform": "douyin"},
+        {"id": "radio", "label": "电台", "url": "https://www.huya.com/sample", "platform": "huya"},
+    ]
+    app.runtime_by_id = {
+        "studio": {"id": "studio", "status": "live", "title": "公园\n散步",
+                   "notification_status": "已接收", "method": "room_page"},
+        "radio": {"id": "radio", "status": "retrying", "last_error": "网络超时", "next_retry": "10:15"},
+    }
+    app._refresh_streamer_views()
+    app.root.update()
+
+
+def test_overview_tracks_selection_and_filters_without_mixing_logs(app):
+    populate_overview(app)
+    view = app.overview
+    for second in range(7):
+        app._append_streamer_log("studio", f"09:32:0{second} [INFO] 检测 {second}")
+    app._append_streamer_log("radio", "10:10:00 [WARNING] 未能连接")
+    app.root.update()
+    assert view.current == "studio"
+    assert view.facts[0].cget("text") == "公园 散步"
+    assert view.facts[1].cget("text") == "直播间页面"
+    assert view.facts[2].cget("text") == "已接收"
+    assert [label.cget("text") for _, label in view.activity] == [f"检测 {i}" for i in range(6, 1, -1)]
+    view.filters["attention"].invoke()
+    app.root.update()
+    assert view.tree.get_children() == ("radio",)
+    assert view.current == app.selected_streamer_id == "radio"
+    assert "下次重试 10:15" in view.facts[1].cget("text")
+    assert view.activity[0][1].cget("text") == "未能连接"
+    assert not view.activity[1][1].winfo_manager()
+    view.query.set("抖音")
+    app.root.update()
+    assert not view.tree.get_children() and not view.tree.selection()
+    assert not view.panel.winfo_manager()
+    view.empty_action.invoke()
+    app.root.update()
+    assert view.tree.selection() == ("studio",)
+    view.query.set("电台")
+    app.root.update()
+    assert view.current == "radio"
+    app._refresh_streamer_views()
+    app.root.update()
+    assert view.tree.get_children() == ("radio",)
+    view.clear_filter()
+    app.root.update()
+    assert view.tree.selection() == ("radio",)
+    assert view.tree.get_children() == ("studio", "radio")
+
+
+def test_empty_and_new_streamer_do_not_leave_stale_selection(app):
+    view = app.overview
+    assert view.empty_action.cget("text") == "新增主播"
+    assert app.remove_button.instate(["disabled"])
+    populate_overview(app)
+    app._new_streamer()
+    app.root.update()
+    assert not app.status_tree.selection() and not app.streamer_tree.selection()
+    assert not app.selected_streamer_id
+    assert app.remove_button.instate(["disabled"])
+    assert app.overview.log.instate(["disabled"])
+    assert app.notebook.index("current") == 1
+
+
+def test_monitoring_without_live_stream_and_repeated_tray_commands(app):
+    populate_overview(app)
+    app.service = Mock()
+    app.service_thread = Mock()
+    app.service_thread.is_alive.return_value = True
+    app.service.snapshot.return_value = [{"id": "studio", "status": "offline"}]
+    app._set_running_ui(True)
+    app._handle_event({"type": "tray_start"})
+    app.service.stop.assert_not_called()
+    app._handle_event({"type": "status", "streamer_id": "studio"})
+    assert app.global_status_var.get() == "监控中"
+    assert app.global_detail_var.get() == "1 个任务运行，0 个直播中"
+    assert not app.overview.new.winfo_manager()
+    app._handle_event({"type": "tray_stop"})
+    app._handle_event({"type": "tray_stop"})
+    app._handle_event({"type": "status", "streamer_id": "studio"})
+    app.service.stop.assert_called_once_with()
+    assert app.global_status_var.get() == "停止中"
+    assert app.stop_selected_button.instate(["disabled"])
+    app._handle_event({"type": "service_finished", "success": True})
+    assert app.global_status_var.get() == "已停止"

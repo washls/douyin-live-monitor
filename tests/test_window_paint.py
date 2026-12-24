@@ -12,21 +12,9 @@ from douyin_monitor.gui_app import MonitorGui
 from douyin_monitor.streamer_config import save_config_atomic
 
 
-@pytest.fixture(scope="module")
-def paint_runtime():
-    try:
-        root = tk.Tk()
-    except tk.TclError as exc:
-        pytest.skip(f"Tk display unavailable: {exc}")
-    root.withdraw()
-    yield root
-    root.destroy()
-
-
 @pytest.fixture
-def paint_app(tmp_path, monkeypatch, paint_runtime):
-    root = tk.Toplevel(paint_runtime)
-    root.withdraw()
+def paint_app(tmp_path, monkeypatch, tk_window):
+    root = tk_window
     config = monitor._default_config()
     path = tmp_path / "config.json"
     save_config_atomic(path, config)
@@ -45,10 +33,6 @@ def paint_app(tmp_path, monkeypatch, paint_runtime):
         yield app
     finally:
         app.shutdown_after_mainloop()
-        for after_id in root.tk.call("after", "info"):
-            root.after_cancel(after_id)
-        if root.winfo_exists():
-            root.destroy()
 
 
 def descendants(widget):

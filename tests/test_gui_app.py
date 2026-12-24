@@ -245,6 +245,11 @@ def assert_scaled_layout_controls_remain_accessible(root, path, streamer_id, mon
         app.show_window()
         root.deiconify()
         root.update()
+        assert app.status_tree.winfo_viewable()
+        assert app.overview.panel.winfo_viewable()
+        assert app.status_tree["displaycolumns"] == ("name", "status")
+        app.notebook.select(1)
+        root.update()
         tree = app.streamer_tree
         width = tree.winfo_width()
         name_x, _y, name_width, _height = tree.bbox(streamer_id, "name")
@@ -255,8 +260,6 @@ def assert_scaled_layout_controls_remain_accessible(root, path, streamer_id, mon
         assert tree.bbox(streamer_id, "platform")[0] < width
         assert tree.cget("xscrollcommand")
 
-        app.notebook.select(1)
-        root.update()
         app.save_streamer_button.event_generate("<FocusIn>")
         root.update()
         viewport_top = app.detail_canvas.winfo_rooty()
@@ -281,12 +284,8 @@ def test_project_repository_link_opens_the_fixed_address(monkeypatch):
     assert opened == [PROJECT_REPOSITORY_URL]
 
 
-def test_real_tk_window_builds_and_selects_first_streamer(tmp_path, monkeypatch):
-    try:
-        root = tk.Tk()
-    except tk.TclError as exc:
-        pytest.skip(f"Tk display unavailable: {exc}")
-    root.withdraw()
+def test_real_tk_window_builds_and_selects_first_streamer(tmp_path, monkeypatch, tk_window):
+    root = tk_window
     config = monitor._default_config()
     first = add_streamer(
         config,
@@ -397,8 +396,11 @@ def test_real_tk_window_builds_and_selects_first_streamer(tmp_path, monkeypatch)
             assert tree.set(bilibili["id"], "platform") == "哔哩哔哩"
             assert tree.set(kuaishou["id"], "platform") == "快手（实验）"
             for column in tree["columns"]:
-                assert str(tree.heading(column, "anchor")) == "center"
-                assert str(tree.column(column, "anchor")) == "center"
+                if tree is app.status_tree and column not in tree["displaycolumns"]:
+                    continue
+                anchor = "w" if tree is app.status_tree and column == "name" else "center"
+                assert str(tree.heading(column, "anchor")) == anchor
+                assert str(tree.column(column, "anchor")) == anchor
         assert app.status_tree.bind("<Double-1>")
         assert app.stop_selected_button.cget("text") == "停止所选主播"
         assert str(app.stop_selected_button.cget("state")) == tk.DISABLED
@@ -764,3 +766,30 @@ def test_settings_save_rolls_back_autostart_when_config_write_fails(
 
     assert app.config == original
     restore.assert_called_once_with(old_snapshot)
+
+
+def test_restore_draws_canvas_before_children_then_reveals_window_once():
+    app = MonitorGui.__new__(MonitorGui)
+    app.root = Mock()
+    app.root.state.return_value = "normal"
+    app.root.winfo_exists.return_value = True
+    app.exiting = False
+    app._window_paint_alpha = 0.9
+    app._window_paint_job = "paint"
+    canvas = Mock(spec=tk.Canvas)
+    child = Mock(spec=tk.Frame)
+    dialog = Mock(spec=tk.Toplevel)
+    app.root.winfo_children.return_value = [canvas, dialog]
+    canvas.winfo_children.return_value = [child]
+    child.winfo_children.return_value = []
+    order = []
+    app.root.update_idletasks.side_effect = lambda: order.append("flush")
+    canvas.event_generate.side_effect = lambda *_a, **_kw: order.append("canvas")
+    child.event_generate.side_effect = lambda *_a, **_kw: order.append("child")
+    app.root.attributes.side_effect = lambda *_a: order.append("show")
+    app._paint_window()
+    assert order == ["flush", "canvas", "flush", "child", "flush", "show"]
+    dialog.event_generate.assert_not_called()
+    app.root.attributes.assert_called_once_with("-alpha", 0.9)
+    assert app._window_paint_job is None
+    assert app._window_paint_alpha is None

@@ -18,7 +18,9 @@ from tkinter.scrolledtext import ScrolledText
 from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Union
 
 import monitor
-from .app_icon import window_icon_png
+from .app_icon import load_app_icon, window_icon_png
+from .gui_overview import METHOD_LABELS, Overview
+from .gui_theme import AutoScrollbar, COLORS, configure_theme, status_lights
 from .application import (
     create_monitor_service,
     create_notifier,
@@ -56,25 +58,14 @@ from .windows_integration import (
 )
 
 
-COLORS = {
-    "canvas": "#f3f3f3",
-    "sidebar": "#f8f8f8",
-    "surface": "#ffffff",
-    "text": "#1a1a1a",
-    "muted": "#606060",
-    "border": "#d6d6d6",
-    "accent": "#0067c0",
-    "success": "#0f7b0f",
-    "danger": "#c42b1c",
-    "warning": "#9d5d00",
-}
-
 MAX_STREAMER_LOG_LINES = 500
 MAX_PENDING_LOG_EVENTS = 2000
 MAX_LOG_EVENTS_PER_TICK = 200
 
 STATUS_TEXT = {
     "pending": "待启动",
+    "monitoring": "监控中",
+    "stopping": "停止中",
     "retrying": "等待重试",
     "unknown": "待检测",
     "starting": "启动中",
@@ -324,6 +315,7 @@ class MonitorGui:
         self.push_selected_ids = list(self.config.get("selected_channel_ids", []))
         self.push_results: Dict[str, str] = {}
         self.monitoring_ui_active = False
+        self.stopping = False
         self.selected_streamer_id = ""
         self.runtime_by_id: Dict[str, Dict[str, Any]] = {}
         self.streamer_logs = StreamerLogStore(max_lines=MAX_STREAMER_LOG_LINES)
@@ -331,6 +323,7 @@ class MonitorGui:
             maxsize=MAX_PENDING_LOG_EVENTS
         )
         self.streamer_log_handler: Optional[StreamerLogHandler] = None
+        self._activity_job = None
         self.streamer_log_windows: Dict[str, Dict[str, Any]] = {}
         self.tray_controller: Optional[TrayController] = None
         self.tray_available = False
@@ -347,6 +340,7 @@ class MonitorGui:
         self._refresh_streamer_views()
         self._load_settings_into_form()
         self._set_global_status("stopped", "监控未启动")
+        self.notebook.bind("<<NotebookTabChanged>>", self._sync_status_detail, add="+")
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self._start_tray()
         self.root.after(200, self._drain_events)
@@ -399,19 +393,24 @@ class MonitorGui:
                 return
             self.root.update_idletasks()
 
-            def paint(widget: tk.Misc) -> None:
-                if widget.winfo_toplevel() is not self.root or not widget.winfo_viewable():
-                    return
+            # A Canvas maps its embedded frame during the next idle pass.
+            # Expose those first, then batch the remaining controls together.
+            def expose(widget: tk.Misc) -> None:
                 widget.event_generate(
                     "<Expose>", x=0, y=0, width=widget.winfo_width(),
                     height=widget.winfo_height(), count=0, when="now",
                 )
-                # Canvas paints map embedded frames; finish that before walking children.
-                widget.update_idletasks()
-                for child in widget.winfo_children():
-                    paint(child)
 
-            paint(self.root)
+            def visit(widget: tk.Misc, canvases: bool) -> None:
+                if isinstance(widget, tk.Canvas) == canvases:
+                    expose(widget)
+                for child in widget.winfo_children():
+                    if not isinstance(child, tk.Toplevel) and child.winfo_viewable():
+                        visit(child, canvases)
+
+            for canvases in (True, False):
+                visit(self.root, canvases)
+                self.root.update_idletasks()
         except tk.TclError:
             logging.debug("Window closed during frame preparation", exc_info=True)
         finally:
@@ -509,10 +508,10 @@ class MonitorGui:
         return tk.PhotoImage(master=self.root, data=window_icon_png(), format="png")
 
     def _configure_fonts(self) -> None:
-        default_font = tkfont.nametofont("TkDefaultFont", root=self.root)
+        default_font = tkfont.Font(root=self.root, name="TkDefaultFont", exists=True)
         self.font_family = select_ui_font_family(tkfont.families(self.root), default_font.actual("family"))
         for name in ("TkDefaultFont", "TkTextFont", "TkMenuFont"):
-            tkfont.nametofont(name, root=self.root).configure(family=self.font_family, size=10)
+            tkfont.Font(root=self.root, name=name, exists=True).configure(family=self.font_family, size=10)
         self.fonts = {
             "body": tkfont.Font(root=self.root, family=self.font_family, size=10),
             "heading": tkfont.Font(root=self.root, family=self.font_family, size=11, weight="bold"),
@@ -522,58 +521,9 @@ class MonitorGui:
         }
 
     def _configure_styles(self) -> None:
-        style = ttk.Style(self.root)
-        if "vista" in style.theme_names():
-            style.theme_use("vista")
         self._configure_fonts()
-        style.configure(".", font=self.fonts["body"])
-        for name in ("TLabel", "TButton", "TEntry", "TCombobox", "TRadiobutton", "TCheckbutton", "TNotebook.Tab"):
-            style.configure(name, font=self.fonts["body"])
-        style.configure("App.TFrame", background=COLORS["canvas"])
-        style.configure("Sidebar.TFrame", background=COLORS["sidebar"])
-        style.configure("Surface.TFrame", background=COLORS["surface"])
-        style.configure(
-            "Title.TLabel",
-            background=COLORS["canvas"],
-            foreground=COLORS["text"],
-            font=self.fonts["title"],
-        )
-        style.configure(
-            "Subtitle.TLabel",
-            background=COLORS["canvas"],
-            foreground=COLORS["muted"],
-            font=self.fonts["body"],
-        )
-        style.configure(
-            "Section.TLabel",
-            background=COLORS["surface"],
-            foreground=COLORS["text"],
-            font=self.fonts["heading"],
-        )
-        style.configure(
-            "Muted.TLabel",
-            background=COLORS["surface"],
-            foreground=COLORS["muted"],
-        )
-        style.configure("Surface.TLabelframe", background=COLORS["surface"])
-        style.configure(
-            "Surface.TLabelframe.Label",
-            background=COLORS["surface"],
-            foreground=COLORS["text"],
-            font=self.fonts["heading"],
-        )
-        style.configure(
-            "Primary.TButton", padding=(self._px(16), self._px(8))
-        )
-        style.configure("Action.TButton", padding=(self._px(12), self._px(7)))
-        rowheight = max(self._px(34), self.fonts["body"].metrics("linespace") + self._px(12))
-        style.configure("Treeview", rowheight=rowheight, font=self.fonts["body"])
-        style.configure("Treeview.Heading", font=self.fonts["heading"])
-        style.map(
-            "Treeview",
-            background=[("selected", "#dcecff")],
-            foreground=[("selected", COLORS["text"])],
-        )
+        self._theme_images = configure_theme(self.root, self._px, self.fonts, self.compact_layout)
+        self.status_lights = status_lights(self.root, self._px)
 
     def _create_variables(self) -> None:
         self.global_status_var = tk.StringVar(master=self.root)
@@ -600,84 +550,44 @@ class MonitorGui:
         self.root.grid_rowconfigure(1, weight=1)
         self.root.grid_columnconfigure(0, weight=1)
 
-        header = ttk.Frame(
-            self.root,
-            style="App.TFrame",
-            padding=(self._px(24), self._px(18), self._px(24), self._px(14)),
-        )
+        px = self._px
+        gap = px(12 if self.compact_layout else 24)
+        header = ttk.Frame(self.root, padding=(gap, px(9 if self.compact_layout else 16), gap, px(5)))
         header.grid(row=0, column=0, sticky="ew")
-        header.grid_columnconfigure(1, weight=1)
-        ttk.Label(header, text="直播监听器", style="Title.TLabel").grid(
-            row=0, column=0, sticky="w"
-        )
-        ttk.Label(
-            header,
-            text=f"v{monitor.APP_VERSION}  ·  多平台主播监控",
-            style="Subtitle.TLabel",
-        ).grid(row=1, column=0, sticky="w", pady=(self._px(3), 0))
+        header.grid_columnconfigure(3, weight=1)
+        if self._app_icon is not None:
+            from PIL import ImageTk
 
-        status_box = ttk.Frame(header, style="App.TFrame")
-        status_box.grid(
-            row=0,
-            column=1,
-            rowspan=2,
-            sticky="e",
-            padx=(self._px(16), self._px(18)),
+            self._brand = ImageTk.PhotoImage(load_app_icon(size=px(44)), master=self.root)
+            ttk.Label(header, image=self._brand).grid(row=0, column=0, padx=(0, px(9)))
+        ttk.Label(header, text="直播监听器", style="Title.TLabel").grid(row=0, column=1)
+        ttk.Label(header, text=f"v{monitor.APP_VERSION}", style="Muted.TLabel").grid(
+            row=0, column=2, padx=px(10), pady=(px(5), 0)
         )
+        status_box = ttk.Frame(header)
+        status_box.grid(row=0, column=3, sticky="e", padx=px(18))
         self.status_dot = tk.Label(
-            status_box,
-            text="●",
-            fg=COLORS["muted"],
-            bg=COLORS["canvas"],
-            font=self.fonts["symbol"],
+            status_box, text="●", fg=COLORS["muted"], bg=COLORS["surface"],
+            borderwidth=0, font=self.fonts["body"],
         )
-        self.status_dot.grid(
-            row=0, column=0, rowspan=2, padx=(0, self._px(7))
+        self.status_dot.grid(row=0, column=0, padx=(0, px(5)))
+        ttk.Label(status_box, textvariable=self.global_status_var).grid(row=0, column=1)
+        self.status_detail = ttk.Label(
+            status_box, textvariable=self.global_detail_var, style="Muted.TLabel",
+            wraplength=px(204 if self.compact_layout else 300),
         )
-        ttk.Label(status_box, textvariable=self.global_status_var, style="Subtitle.TLabel").grid(
-            row=0, column=1, sticky="e"
-        )
-        ttk.Label(status_box, textvariable=self.global_detail_var, style="Subtitle.TLabel").grid(
-            row=1, column=1, sticky="e"
-        )
-
+        self.status_detail.grid(row=0, column=2, padx=(px(12), 0))
         self.start_button = ttk.Button(
-            header,
-            text="开始监控",
-            style="Primary.TButton",
-            command=self._start_monitoring,
-            width=12,
+            header, text="开始监控", style="Primary.TButton",
+            command=self._start_monitoring, width=9,
         )
-        self.start_button.grid(row=0, column=2, rowspan=2, sticky="e")
-
-        paned = ttk.Panedwindow(self.root, orient=tk.HORIZONTAL)
-        paned.grid(
-            row=1,
-            column=0,
-            sticky="nsew",
-            padx=self._px(20),
-            pady=(0, self._px(14)),
-        )
-
-        sidebar_width = 280 if self.compact_layout else 350
-        sidebar = ttk.Frame(
-            paned,
-            style="Sidebar.TFrame",
-            padding=self._px(14),
-            width=self._px(sidebar_width),
-        )
-        content = ttk.Frame(
-            paned, style="Surface.TFrame", padding=self._px(14)
-        )
-        paned.add(sidebar, weight=0)
-        paned.add(content, weight=2)
-        self._build_sidebar(sidebar)
-        self._build_content(content)
+        self.start_button.grid(row=0, column=4)
+        self._build_content(self.root)
 
         footer = ttk.Frame(
             self.root,
             style="App.TFrame",
-            padding=(self._px(22), 0, self._px(22), self._px(12)),
+            padding=(0, px(6 if self.compact_layout else 10)),
         )
         footer.grid(row=2, column=0, sticky="ew")
         footer.grid_columnconfigure(0, weight=1)
@@ -688,7 +598,7 @@ class MonitorGui:
         )
         ttk.Label(
             source_notice,
-            text=f"{PROJECT_SOURCE_NOTICE} · 项目地址：",
+            text=f"{PROJECT_SOURCE_NOTICE}    ",
             style="Subtitle.TLabel",
         ).grid(row=0, column=0, sticky="e")
         self.project_link = tk.Label(
@@ -704,7 +614,10 @@ class MonitorGui:
             highlightthickness=0,
             takefocus=True,
         )
-        self.project_link.grid(row=0, column=1, sticky="w")
+        if self.work_area[2] < self.display_scale * 610:
+            self.project_link.grid(row=1, column=0)
+        else:
+            self.project_link.grid(row=0, column=1, sticky="w")
         self.project_link.bind("<Button-1>", self._open_project_repository)
         self.project_link.bind("<Return>", self._open_project_repository)
         self.project_link.bind("<space>", self._open_project_repository)
@@ -720,17 +633,17 @@ class MonitorGui:
     def _build_sidebar(self, parent: ttk.Frame) -> None:
         parent.grid_rowconfigure(1, weight=1)
         parent.grid_columnconfigure(0, weight=1)
-        title_row = ttk.Frame(parent, style="Sidebar.TFrame")
+        title_row = ttk.Frame(parent, style="Surface.TFrame")
         title_row.grid(row=0, column=0, sticky="ew", pady=(0, self._px(10)))
         title_row.grid_columnconfigure(0, weight=1)
         ttk.Label(
             title_row,
-            text="主播任务",
-            background=COLORS["sidebar"],
+            text="主播列表",
+            background=COLORS["surface"],
             font=self.fonts["heading"],
         ).grid(row=0, column=0, sticky="w")
         self.streamer_count_label = ttk.Label(
-            title_row, text="0 个", background=COLORS["sidebar"]
+            title_row, text="0 个", style="Muted.TLabel"
         )
         self.streamer_count_label.grid(row=0, column=1, sticky="e")
 
@@ -739,7 +652,7 @@ class MonitorGui:
             columns=("status", "platform", "name"),
             show="headings",
             selectmode="browse",
-            height=12,
+            height=6,
         )
         self.streamer_tree.heading("status", text="状态", anchor=tk.CENTER)
         self.streamer_tree.heading("platform", text="平台", anchor=tk.CENTER)
@@ -760,7 +673,7 @@ class MonitorGui:
         )
         self.streamer_tree.column(
             "name",
-            width=self._px(128),
+            width=self._px(160),
             minwidth=self._px(86),
             stretch=True,
             anchor=tk.CENTER,
@@ -768,11 +681,11 @@ class MonitorGui:
         self.streamer_tree.grid(row=1, column=0, sticky="nsew")
         self.streamer_tree.bind("<<TreeviewSelect>>", self._on_streamer_selected)
         self.streamer_tree.bind("<Configure>", self._fit_streamer_columns)
-        sidebar_scroll = ttk.Scrollbar(
+        sidebar_scroll = AutoScrollbar(
             parent, orient=tk.VERTICAL, command=self.streamer_tree.yview
         )
         sidebar_scroll.grid(row=1, column=1, sticky="ns")
-        sidebar_horizontal_scroll = ttk.Scrollbar(
+        sidebar_horizontal_scroll = AutoScrollbar(
             parent, orient=tk.HORIZONTAL, command=self.streamer_tree.xview
         )
         sidebar_horizontal_scroll.grid(row=2, column=0, sticky="ew")
@@ -781,7 +694,7 @@ class MonitorGui:
             xscrollcommand=sidebar_horizontal_scroll.set,
         )
 
-        actions = ttk.Frame(parent, style="Sidebar.TFrame")
+        actions = ttk.Frame(parent, style="Surface.TFrame")
         actions.grid(
             row=3,
             column=0,
@@ -809,7 +722,7 @@ class MonitorGui:
     def _fit_streamer_columns(self, event: Any) -> None:
         """Keep all three identities visible as the sidebar narrows."""
         available = max(3, int(event.width) - 4)
-        preferred = tuple(self._px(width) for width in (76, 94, 128))
+        preferred = tuple(self._px(width) for width in (76, 94, 160))
         body = self.fonts["body"]
         heading = self.fonts["heading"]
         padding = self._px(12)
@@ -823,234 +736,121 @@ class MonitorGui:
         ):
             self.streamer_tree.column(column, width=width, minwidth=1)
 
-    def _build_content(self, parent: ttk.Frame) -> None:
-        parent.grid_rowconfigure(0, weight=1)
-        parent.grid_columnconfigure(0, weight=1)
+    def _build_content(self, parent: tk.Misc) -> None:
+        px = self._px
+        gap = px(12 if self.compact_layout else 24)
         self.notebook = ttk.Notebook(parent)
-        self.notebook.grid(row=0, column=0, sticky="nsew")
-        status_tab = ttk.Frame(
-            self.notebook, style="Surface.TFrame", padding=self._px(16)
-        )
-        detail_tab = ttk.Frame(
-            self.notebook, style="Surface.TFrame", padding=self._px(16)
-        )
-        settings_tab = ttk.Frame(self.notebook, style="Surface.TFrame")
-        push_tab = ttk.Frame(self.notebook, style="Surface.TFrame")
-        self.notebook.add(status_tab, text="运行状态")
-        self.notebook.add(detail_tab, text="主播详情")
-        self.notebook.add(settings_tab, text="监控设置")
-        self.notebook.add(push_tab, text="推送设置")
-        self._build_status_tab(status_tab)
-        self.detail_canvas = self._build_scrollable_form(
-            detail_tab, self._build_detail_tab, padding=0
-        )
-        self._build_scrollable_settings_tab(settings_tab)
-        self.push_canvas = self._build_scrollable_form(
-            push_tab, self._build_push_tab, padding=self._px(16)
-        )
+        self.notebook.grid(row=1, column=0, sticky="nsew", padx=0)
+        self.notebook.enable_traversal()
+        pages = []
+        for label in ("运行状态", "主播详情", "监控设置", "推送设置"):
+            page = ttk.Frame(self.notebook)
+            self.notebook.add(page, text=label)
+            ttk.Separator(page).pack(fill=tk.X)
+            body = ttk.Frame(page)
+            body.pack(fill=tk.BOTH, expand=True)
+            pages.append(body)
+        status, detail, settings, push = pages
+        status.configure(padding=(gap, px(8 if self.compact_layout else 16)))
+        self._build_status_tab(status)
+        detail.configure(padding=(gap, px(10 if self.compact_layout else 16)))
+        detail.grid_rowconfigure(0, weight=1)
+        detail.grid_columnconfigure(2, weight=1)
+        sidebar = ttk.Frame(detail)
+        sidebar.grid(row=0, column=0, sticky="ns")
+        self._build_sidebar(sidebar)
+        ttk.Separator(detail, orient=tk.VERTICAL).grid(row=0, column=1, sticky="ns", padx=gap)
+        form = ttk.Frame(detail)
+        form.grid(row=0, column=2, sticky="nsew")
+        self.detail_canvas = self._build_scrollable_form(form, self._build_detail_tab, padding=0)
+        self.settings_canvas = self._build_scrollable_form(settings, self._build_settings_tab, padding=gap)
+        self.push_canvas = self._build_scrollable_form(push, self._build_push_tab, padding=gap)
         self._refresh_push_channels()
 
     def _build_status_tab(self, parent: ttk.Frame) -> None:
-        parent.grid_rowconfigure(2, weight=1)
-        parent.grid_columnconfigure(0, weight=1)
-        ttk.Label(parent, text="任务状态", style="Section.TLabel").grid(
-            row=0, column=0, sticky="w"
+        px = self._px
+        body = self.fonts["body"]
+        self.overview = Overview(
+            parent, px=px, compact=self.compact_layout, lights=self.status_lights,
+            status_width=max(px(104), body.measure("下播待确认") + px(16)),
+            scroll_form=self._build_scrollable_form,
+            on_new=self._new_streamer, on_log=self._show_streamer_log, on_stop=self._stop_selected_streamer,
         )
-        ttk.Label(
-            parent,
-            text="各平台独立检测与恢复，访问受限时等待重试。",
-            style="Muted.TLabel",
-        ).grid(
-            row=1,
-            column=0,
-            sticky="w",
-            pady=(self._px(4), self._px(12)),
-        )
-        self.status_tree = ttk.Treeview(
-            parent,
-            columns=("status", "platform", "name", "last_check", "detail"),
-            show="headings",
-        )
-        for column, label in (
-            ("status", "状态"),
-            ("platform", "平台"),
-            ("name", "主播"),
-            ("last_check", "最后检测"),
-            ("detail", "详情"),
-        ):
-            self.status_tree.heading(column, text=label, anchor=tk.CENTER)
-        self.status_tree.column(
-            "status", width=self._px(82), stretch=False, anchor=tk.CENTER
-        )
-        self.status_tree.column(
-            "platform", width=self._px(96), stretch=False, anchor=tk.CENTER
-        )
-        self.status_tree.column(
-            "name", width=self._px(150), minwidth=self._px(110), anchor=tk.CENTER
-        )
-        self.status_tree.column(
-            "last_check", width=self._px(112), stretch=False, anchor=tk.CENTER
-        )
-        self.status_tree.column(
-            "detail", width=self._px(250), minwidth=self._px(140), anchor=tk.CENTER
-        )
-        self.status_tree.grid(row=2, column=0, sticky="nsew")
-        scroll = ttk.Scrollbar(parent, orient=tk.VERTICAL, command=self.status_tree.yview)
-        scroll.grid(row=2, column=1, sticky="ns")
-        horizontal_scroll = ttk.Scrollbar(
-            parent, orient=tk.HORIZONTAL, command=self.status_tree.xview
-        )
-        horizontal_scroll.grid(row=3, column=0, sticky="ew")
-        self.status_tree.configure(
-            yscrollcommand=scroll.set, xscrollcommand=horizontal_scroll.set
-        )
+        self.status_tree = self.overview.tree
+        self.stop_selected_button = self.overview.stop
         self.status_tree.bind("<Double-1>", self._on_status_tree_double_click)
-        self.status_tree.bind(
-            "<<TreeviewSelect>>", self._on_status_selection_changed
-        )
-        self.status_tree.tag_configure("live", foreground=COLORS["success"])
-        self.status_tree.tag_configure("error", foreground=COLORS["danger"])
-        self.status_tree.tag_configure("restricted", foreground=COLORS["warning"])
-        self.status_tree.tag_configure("suspended", foreground=COLORS["warning"])
+        self.status_tree.bind("<<TreeviewSelect>>", self._on_status_selection_changed)
+        self.root.bind("<Control-f>", self._focus_search, add="+")
 
-        status_actions = ttk.Frame(parent, style="Surface.TFrame")
-        status_actions.grid(
-            row=4,
-            column=0,
-            columnspan=2,
-            sticky="ew",
-            pady=(self._px(12), 0),
-        )
-        status_actions.grid_columnconfigure(0, weight=1)
-        ttk.Label(
-            status_actions,
-            text="选择一个任务，可只停止该主播的本次监控。",
-            style="Muted.TLabel",
-        ).grid(row=0, column=0, sticky="w")
-        self.stop_selected_button = ttk.Button(
-            status_actions,
-            text="停止所选主播",
-            style="Action.TButton",
-            command=self._stop_selected_streamer,
-            state=tk.DISABLED,
-        )
-        self.stop_selected_button.grid(row=0, column=1, sticky="e")
+    def _focus_search(self, _event=None) -> str:
+        self.notebook.select(0)
+        if not self.entries:
+            self.overview.empty_action.focus_set()
+            return "break"
+        self.overview.search.focus_set()
+        self.overview.search.selection_range(0, tk.END)
+        return "break"
 
     def _build_detail_tab(self, parent: ttk.Frame) -> None:
         parent.grid_columnconfigure(0, weight=1)
-        ttk.Label(parent, text="主播详情", style="Section.TLabel").grid(
-            row=0, column=0, sticky="w"
-        )
-        ttk.Label(
-            parent,
-            text="选择左侧任务后编辑，或点击“新增主播”清空表单。",
-            style="Muted.TLabel",
-        ).grid(
-            row=1,
-            column=0,
-            sticky="w",
-            pady=(self._px(4), self._px(18)),
-        )
-        form = ttk.LabelFrame(
-            parent,
-            text="任务配置",
-            style="Surface.TLabelframe",
-            padding=self._px(16),
-        )
-        form.grid(row=2, column=0, sticky="ew")
-        form.grid_columnconfigure(1, weight=1)
-        ttk.Label(form, text="本地 ID").grid(
-            row=0, column=0, sticky="w", pady=self._px(7)
-        )
-        ttk.Entry(form, textvariable=self.streamer_id_var, state="readonly").grid(
-            row=0,
-            column=1,
-            sticky="ew",
-            padx=(self._px(14), 0),
-            pady=self._px(7),
-        )
-        ttk.Label(form, text="显示名称").grid(
-            row=1, column=0, sticky="w", pady=self._px(7)
-        )
-        self.label_entry = ttk.Entry(form, textvariable=self.streamer_label_var)
-        self.label_entry.grid(
-            row=1,
-            column=1,
-            sticky="ew",
-            padx=(self._px(14), 0),
-            pady=self._px(7),
-        )
-        ttk.Label(form, text="主播链接").grid(
-            row=2, column=0, sticky="w", pady=self._px(7)
-        )
-        self.url_entry = ttk.Entry(form, textvariable=self.streamer_url_var)
-        self.url_entry.grid(
-            row=2,
-            column=1,
-            sticky="ew",
-            padx=(self._px(14), 0),
-            pady=self._px(7),
-        )
-        ttk.Label(form, text="平台").grid(
-            row=3, column=0, sticky="w", pady=self._px(7)
-        )
-        self.streamer_platform_label = ttk.Label(
-            form,
-            textvariable=self.streamer_platform_var,
-            style="Muted.TLabel",
-        )
-        self.streamer_platform_label.grid(
-            row=3,
-            column=1,
-            sticky="ew",
-            padx=(self._px(14), 0),
-            pady=self._px(7),
-        )
-        self.streamer_url_var.trace_add("write", self._update_streamer_platform)
-        self.enabled_check = ttk.Checkbutton(
-            form, text="启用此主播", variable=self.streamer_enabled_var
-        )
-        self.enabled_check.grid(
-            row=4,
-            column=1,
-            sticky="w",
-            padx=(self._px(14), 0),
-            pady=(self._px(8), self._px(4)),
-        )
-        self.platform_support_label = ttk.Label(
-            parent,
-            text=PLATFORM_LINK_EXAMPLES,
-            style="Muted.TLabel",
-            justify=tk.LEFT,
-            wraplength=self._px(560),
-        )
-        self.platform_support_label.grid(
-            row=3, column=0, sticky="ew", pady=(self._px(12), 0)
-        )
-        parent.bind(
-            "<Configure>",
-            lambda event: self.platform_support_label.configure(
-                wraplength=max(1, event.width)
-            ),
-            add="+",
-        )
-        action_row = ttk.Frame(parent, style="Surface.TFrame")
-        action_row.grid(
-            row=4, column=0, sticky="e", pady=(self._px(12), 0)
-        )
-        self.save_streamer_button = ttk.Button(
-            action_row,
-            text="保存主播",
-            style="Primary.TButton",
-            command=self._save_streamer,
-        )
-        self.save_streamer_button.grid(row=0, column=0)
+        px = self._px
+        row_gap = px(3 if self.compact_layout else 5)
+        self.editor_title = ttk.Label(parent, text="新增主播", style="Section.TLabel")
+        self.editor_title.grid(row=0, column=0, sticky="w", pady=(0, 2 * row_gap))
+        self.editor_hint = ttk.Label(parent, text="停止监控后可编辑", style="Muted.TLabel")
+        self.editor_hint.grid(row=0, column=0, sticky="e", padx=px(6), pady=(0, 2 * row_gap))
+        self.editor_hint.grid_remove()
 
-    def _build_scrollable_settings_tab(self, parent: ttk.Frame) -> None:
-        """Keep all settings reachable on short or heavily scaled displays."""
-        self.settings_canvas = self._build_scrollable_form(
-            parent, self._build_settings_tab, padding=self._px(16)
+        form = ttk.Frame(parent, padding=(0, 0, px(8), 0))
+        form.grid(row=1, column=0, sticky="ew")
+        form.grid_columnconfigure(1, weight=1)
+        for row, label in enumerate(("主播链接", "平台", "显示名称", "本地 ID")):
+            ttk.Label(form, text=label).grid(
+                row=row, column=0, sticky="w", padx=(0, px(16)), pady=row_gap
+            )
+        self.url_entry = ttk.Entry(form, textvariable=self.streamer_url_var)
+        self.url_entry.grid(row=0, column=1, sticky="ew", pady=row_gap)
+        self.streamer_platform_label = ttk.Label(
+            form, textvariable=self.streamer_platform_var, style="Muted.TLabel",
         )
+        self.streamer_platform_label.grid(row=1, column=1, sticky="ew")
+        self.streamer_url_var.trace_add("write", self._update_streamer_platform)
+        self.label_entry = ttk.Entry(form, textvariable=self.streamer_label_var)
+        self.label_entry.grid(row=2, column=1, sticky="ew", pady=row_gap)
+        ttk.Entry(form, textvariable=self.streamer_id_var, state="readonly").grid(
+            row=3, column=1, sticky="ew", pady=row_gap
+        )
+        self.enabled_check = ttk.Checkbutton(form, text="启用此主播", variable=self.streamer_enabled_var)
+        self.enabled_check.grid(row=4, column=1, sticky="w", pady=2 * row_gap)
+        self.save_streamer_button = ttk.Button(
+            form, text="保存主播", style="Primary.TButton", command=self._save_streamer,
+        )
+        self.save_streamer_button.grid(row=5, column=1, sticky="e", pady=(px(4), px(18)))
+        ttk.Separator(form).grid(row=6, column=0, columnspan=2, sticky="ew")
+        self.platform_support_label = ttk.Label(
+            form, text=PLATFORM_LINK_EXAMPLES, style="Muted.TLabel", justify=tk.LEFT,
+        )
+        self.platform_support_label.grid(row=8, column=0, columnspan=2, sticky="ew")
+        self.examples_button = ttk.Button(
+            form, text="查看链接示例", command=self._toggle_link_examples,
+        )
+        self.examples_button.grid(row=7, column=0, columnspan=2, sticky="w", pady=px(12))
+        self.platform_support_label.grid_remove()
+
+        def fit_labels(event):
+            self.platform_support_label.configure(wraplength=max(1, event.width - px(12)))
+            self.streamer_platform_label.configure(wraplength=max(1, event.width - px(104)))
+
+        form.bind("<Configure>", fit_labels, add="+")
+
+    def _toggle_link_examples(self) -> None:
+        if self.platform_support_label.winfo_manager():
+            self.platform_support_label.grid_remove()
+            self.examples_button.configure(text="查看链接示例")
+        else:
+            self.platform_support_label.grid()
+            self.examples_button.configure(text="收起链接示例")
+            self.root.after_idle(self.detail_canvas.yview_moveto, 1.0)
 
     def _build_scrollable_form(
         self,
@@ -1067,7 +867,7 @@ class MonitorGui:
             highlightthickness=0,
             borderwidth=0,
         )
-        scrollbar = ttk.Scrollbar(
+        scrollbar = AutoScrollbar(
             parent, orient=tk.VERTICAL, command=canvas.yview
         )
         canvas.configure(yscrollcommand=scrollbar.set)
@@ -1138,238 +938,197 @@ class MonitorGui:
         return None
 
     def _build_settings_tab(self, parent: ttk.Frame) -> None:
-        parent.grid_columnconfigure(0, weight=1)
-        ttk.Label(parent, text="监控设置", style="Section.TLabel").grid(
-            row=0, column=0, sticky="w"
-        )
-        ttk.Label(
-            parent,
-            text="监控参数下次启动监控时生效，窗口与系统设置保存后立即生效。",
-            style="Muted.TLabel",
-        ).grid(
-            row=1,
-            column=0,
-            sticky="w",
-            pady=(self._px(4), self._px(14)),
-        )
+        # Keep the two pairs of fields together on narrow, high-DPI screens.
+        stack_titles = self.work_area[2] < 640 * self.display_scale
+        gap = self._px(12)
+        section_gap = self._px(24)
+        if not stack_titles:
+            parent.grid_columnconfigure(0, weight=1)
+        parent.grid_columnconfigure(3, weight=2)
+        parent.grid_columnconfigure(7, weight=2)
+        for row, title in ((1, "直播检测"), (5, "通知提醒"), (9, "窗口与系统")):
+            heading = ttk.Label(parent, text=title, style="Section.TLabel")
+            if stack_titles:
+                heading.grid(row=row - 1, column=0, columnspan=8, sticky="w", pady=(0, gap))
+            else:
+                heading.grid(row=row, column=0, sticky="w", padx=(0, self._px(48)))
+            ttk.Separator(parent).grid(
+                row=row + 2, column=0, columnspan=8, sticky="ew", pady=section_gap
+            )
 
-        timing = ttk.LabelFrame(
-            parent,
-            text="检测与提醒",
-            style="Surface.TLabelframe",
-            padding=self._px(14),
-        )
-        timing.grid(row=2, column=0, sticky="ew")
-        timing.grid_columnconfigure(1, weight=1)
-        if not self.compact_layout:
-            timing.grid_columnconfigure(3, weight=1)
+        # Both groups share the same label, value and unit columns.
         self.setting_inputs = []
-        if self.compact_layout:
-            fields = (
-                ("检测间隔（秒）", self.check_interval_var, 0, 0),
-                ("重复提醒间隔（秒）", self.repeat_interval_var, 1, 0),
-                ("最多重复提醒", self.max_repeat_var, 2, 0),
-                ("并发检测数", self.max_concurrent_var, 3, 0),
+        for row, column, label, variable, unit in (
+            (1, 1, "检测间隔", self.check_interval_var, "秒"),
+            (1, 4, "并发检测数", self.max_concurrent_var, "个"),
+            (5, 1, "重复提醒间隔", self.repeat_interval_var, "秒"),
+            (5, 4, "每场重复上限", self.max_repeat_var, "次"),
+        ):
+            ttk.Label(parent, text=label).grid(
+                row=row, column=column, sticky="w", padx=(0, gap)
             )
-        else:
-            fields = (
-                ("检测间隔（秒）", self.check_interval_var, 0, 0),
-                ("重复提醒间隔（秒）", self.repeat_interval_var, 0, 2),
-                ("最多重复提醒", self.max_repeat_var, 1, 0),
-                ("并发检测数", self.max_concurrent_var, 1, 2),
+            entry = ttk.Entry(
+                parent, textvariable=variable, width=7 if stack_titles else 9, justify=tk.RIGHT
             )
-        for label, variable, row, column in fields:
-            ttk.Label(timing, text=label).grid(
-                row=row,
-                column=column,
-                sticky="w",
-                pady=self._px(7),
-                padx=(0, self._px(10)),
-            )
-            entry = ttk.Entry(timing, textvariable=variable, width=12)
-            entry.grid(
-                row=row,
-                column=column + 1,
-                sticky="ew",
-                pady=self._px(7),
-                padx=(0, self._px(20)),
+            entry.grid(row=row, column=column + 1, sticky="w")
+            ttk.Label(parent, text=unit, style="Muted.TLabel").grid(
+                row=row, column=column + 2, sticky="w",
+                padx=(self._px(8), self._px(48) if column == 1 else 0),
             )
             self.setting_inputs.append(entry)
 
         ttk.Label(
-            timing,
-            text="B站、虎牙和斗鱼至少 30 秒，快手至少 60 秒；同平台依次检测。",
+            parent,
+            text="同平台依次检测。B 站、虎牙和斗鱼至少间隔 30 秒，快手至少 60 秒。",
             style="Muted.TLabel",
-            wraplength=self._px(520),
-        ).grid(
-            row=4 if self.compact_layout else 2,
-            column=0,
-            columnspan=2 if self.compact_layout else 4,
-            sticky="w",
-            pady=(self._px(6), 0),
-        )
+        ).grid(row=2, column=1, columnspan=7, sticky="w", pady=(gap, 0))
 
         options = ttk.Frame(parent, style="Surface.TFrame")
-        options.grid(row=4, column=0, sticky="ew", pady=(self._px(16), 0))
+        options.grid(row=6, column=1, columnspan=7, sticky="w", pady=(gap, 0))
         self.notify_end_check = ttk.Checkbutton(
             options, text="下播时通知", variable=self.notify_end_var
         )
-        self.notify_end_check.grid(
-            row=0, column=0, sticky="w", pady=self._px(4)
-        )
+        self.notify_end_check.grid(row=0, column=0, padx=(0, section_gap))
         self.startup_check = ttk.Checkbutton(
-            options, text="启动时发送汇总通知", variable=self.startup_notify_var
+            options, text="启动监控时发送汇总", variable=self.startup_notify_var
         )
-        self.startup_check.grid(
-            row=1, column=0, sticky="w", pady=self._px(4)
-        )
+        self.startup_check.grid(row=0, column=1, padx=(0, section_gap))
         self.daily_check = ttk.Checkbutton(
-            options, text="启用抖音每日亲密度提醒", variable=self.daily_reminder_var
+            options, text="抖音每日亲密度提醒", variable=self.daily_reminder_var
         )
-        self.daily_check.grid(
-            row=2, column=0, sticky="w", pady=self._px(4)
-        )
+        self.daily_check.grid(row=0, column=2)
 
-        system_frame = ttk.LabelFrame(
-            parent,
-            text="窗口与系统",
-            style="Surface.TLabelframe",
-            padding=self._px(14),
-        )
-        system_frame.grid(row=5, column=0, sticky="ew", pady=(self._px(14), 0))
-        system_frame.grid_columnconfigure(1, weight=1)
-        ttk.Label(system_frame, text="关闭窗口时").grid(
-            row=0, column=0, sticky="w", pady=self._px(6)
-        )
+        ttk.Label(parent, text="关闭窗口时").grid(row=9, column=1, sticky="w")
         self.close_action_combo = ttk.Combobox(
-            system_frame,
+            parent,
             textvariable=self.close_action_var,
             values=tuple(CLOSE_ACTION_LABELS.values()),
             state="readonly" if IS_WINDOWS else tk.DISABLED,
-            width=22,
+            width=16,
         )
         self.close_action_combo.grid(
-            row=0,
-            column=1,
-            sticky="e",
-            padx=(self._px(14), 0),
-            pady=self._px(6),
+            row=9, column=2, columnspan=2, sticky="w", padx=(0, section_gap)
         )
         self.autostart_check = ttk.Checkbutton(
-            system_frame,
+            parent,
             text="Windows 开机自启",
             variable=self.autostart_var,
             state=tk.NORMAL if IS_WINDOWS else tk.DISABLED,
         )
-        self.autostart_check.grid(
-            row=1,
-            column=0,
-            columnspan=2,
-            sticky="w",
-            pady=(self._px(7), self._px(2)),
-        )
+        self.autostart_check.grid(row=9, column=4, columnspan=4, sticky="w")
         ttk.Label(
-            system_frame,
-            text="登录 Windows 后静默进入托盘，并自动监控所有已启用主播。",
-            style="Muted.TLabel",
-        ).grid(row=2, column=0, columnspan=2, sticky="w")
-
-        self.save_settings_button = ttk.Button(
             parent,
+            text="开机自启后，程序在托盘运行并监控所有已启用的主播。",
+            style="Muted.TLabel",
+        ).grid(row=10, column=1, columnspan=7, sticky="w", pady=(gap, 0))
+
+        actions = ttk.Frame(parent, style="Surface.TFrame")
+        actions.grid(row=12, column=0, columnspan=8, sticky="ew")
+        actions.grid_columnconfigure(0, weight=1)
+        ttk.Label(
+            actions,
+            text="系统设置保存后立即生效，检测和通知设置下次启动监控时生效。",
+            style="Muted.TLabel",
+            wraplength=self._px(350 if stack_titles else 520),
+        ).grid(row=0, column=0, sticky="w")
+        self.save_settings_button = ttk.Button(
+            actions,
             text="保存设置",
             style="Primary.TButton",
             command=self._save_settings,
         )
-        self.save_settings_button.grid(
-            row=6, column=0, sticky="e", pady=(self._px(16), 0)
-        )
+        self.save_settings_button.grid(row=0, column=1, padx=(gap, 0))
 
     def _build_push_tab(self, parent: ttk.Frame) -> None:
+        px = self._px
+        gap = px(8)
         parent.grid_columnconfigure(0, weight=1)
-        ttk.Label(parent, text="推送设置", style="Section.TLabel").grid(
+        modes = ttk.Frame(parent)
+        modes.grid(row=0, column=0, sticky="ew", pady=(0, px(14)))
+        modes.grid_columnconfigure(3, weight=1)
+        ttk.Label(modes, text="发送范围", style="Section.TLabel").grid(
             row=0, column=0, sticky="w"
         )
-        ttk.Label(
-            parent,
-            text="管理接收通知的渠道，推送范围在下次启动监控时生效。",
-            style="Muted.TLabel",
-            wraplength=self._px(560),
-        ).grid(row=1, column=0, sticky="w", pady=(self._px(4), self._px(14)))
-        modes = ttk.Frame(parent, style="Surface.TFrame")
-        modes.grid(row=2, column=0, sticky="ew")
         self.push_mode_buttons = []
         for column, (value, label) in enumerate(
-            (("all", "全部渠道"), ("selected", "自选渠道"))
+            (("all", "全部渠道"), ("selected", "自选渠道")), start=1
         ):
             button = ttk.Radiobutton(
                 modes, text=label, variable=self.push_mode_var, value=value,
-                command=self._refresh_push_channels,
+                style="Filter.TRadiobutton", command=self._refresh_push_channels,
             )
-            button.grid(row=0, column=column, sticky="w", padx=(0, self._px(18)))
+            button.grid(row=0, column=column, padx=(px(16) if column == 1 else gap, 0))
             self.push_mode_buttons.append(button)
         ttk.Label(
-            parent, textvariable=self.push_count_var, style="Muted.TLabel",
-        ).grid(row=3, column=0, sticky="w", pady=self._px(8))
-        table = ttk.Frame(parent, style="Surface.TFrame")
-        table.grid(row=4, column=0, sticky="nsew")
+            modes, textvariable=self.push_count_var, style="Muted.TLabel",
+        ).grid(row=0, column=3, sticky="e")
+
+        table = ttk.Frame(parent)
+        table.grid(row=1, column=0, sticky="ew")
         table.grid_columnconfigure(0, weight=1)
         self.push_selection_images = self._create_push_selection_images()
+        ttk.Style(self.root).configure("Push.Treeview.Item", padding=(px(22), 0, 0, 0))
         self.push_tree = ttk.Treeview(
             table, columns=("name", "type", "result"),
-            show=("tree", "headings"), selectmode="browse", height=6,
+            show=("tree", "headings"), selectmode="browse", height=6, style="Push.Treeview",
         )
         for column, label, width in (
-            ("#0", "发送", 54), ("name", "渠道名称", 155),
-            ("type", "渠道类型", 185), ("result", "最近结果", 180),
+            ("#0", "发送", 60), ("name", "渠道名称", 288),
+            ("type", "渠道类型", 244), ("result", "最近结果", 240),
         ):
             self.push_tree.heading(column, text=label, anchor=tk.CENTER)
             self.push_tree.column(
-                column, width=self._px(width), minwidth=self._px(width),
-                stretch=column in {"name", "result"}, anchor=tk.CENTER,
+                column, width=px(width), minwidth=px(width),
+                stretch=column != "#0", anchor=tk.CENTER,
             )
         self.push_tree.grid(row=0, column=0, sticky="nsew")
-        vertical = ttk.Scrollbar(table, orient=tk.VERTICAL, command=self.push_tree.yview)
+        vertical = AutoScrollbar(table, orient=tk.VERTICAL, command=self.push_tree.yview)
         vertical.grid(row=0, column=1, sticky="ns")
-        horizontal = ttk.Scrollbar(table, orient=tk.HORIZONTAL, command=self.push_tree.xview)
+        horizontal = AutoScrollbar(table, orient=tk.HORIZONTAL, command=self.push_tree.xview)
         horizontal.grid(row=1, column=0, sticky="ew")
         self.push_tree.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
         self.push_tree.bind("<Button-1>", self._on_push_click)
         self.push_tree.bind("<space>", self._toggle_push_selection)
         self.push_tree.bind("<<TreeviewSelect>>", self._refresh_push_controls)
-        self.push_tree.bind("<Double-1>", lambda _event: self._edit_push_channel())
+        self.push_tree.bind("<Double-1>", self._on_push_double_click)
+        self.push_tree.bind("<Return>", lambda _event: self._edit_push_channel())
+        self.push_empty = ttk.Label(
+            self.push_tree, text="点击“新增渠道”，添加接收通知的账号或服务。", style="Muted.TLabel"
+        )
+
+        feedback = ttk.Frame(parent)
+        feedback.grid(row=2, column=0, sticky="ew", pady=(px(10), px(18)))
+        feedback.grid_columnconfigure(1, weight=1)
+        self.push_hint = ttk.Label(feedback, style="Muted.TLabel", wraplength=px(340))
+        self.push_hint.grid(row=0, column=0, sticky="w")
         ttk.Label(
-            parent,
-            text="自选模式下点击发送列或按空格勾选；全部模式自动发送到所有渠道。",
-            style="Muted.TLabel", wraplength=self._px(560),
-        ).grid(row=5, column=0, sticky="w", pady=self._px(8))
-        actions = ttk.Frame(parent, style="Surface.TFrame")
-        actions.grid(row=6, column=0, sticky="ew")
+            feedback, textvariable=self.push_test_result_var, style="Muted.TLabel",
+            wraplength=px(430), justify=tk.RIGHT,
+        ).grid(row=0, column=1, sticky="e", padx=(gap, 0))
+
+        actions = ttk.Frame(parent)
+        actions.grid(row=3, column=0, sticky="ew")
+        actions.grid_columnconfigure(3, weight=1)
         self.add_push_button = ttk.Button(actions, text="新增渠道", command=self._new_push_channel)
-        self.edit_push_button = ttk.Button(actions, text="编辑渠道", command=self._edit_push_channel)
-        self.delete_push_button = ttk.Button(actions, text="删除渠道", command=self._delete_push_channel)
+        self.edit_push_button = ttk.Button(actions, text="编辑", command=self._edit_push_channel)
+        self.delete_push_button = ttk.Button(actions, text="删除", command=self._delete_push_channel)
         for column, button in enumerate(
             (self.add_push_button, self.edit_push_button, self.delete_push_button)
         ):
-            button.grid(row=0, column=column, padx=(0, self._px(8)), pady=self._px(4))
-        tests = ttk.Frame(parent, style="Surface.TFrame")
-        tests.grid(row=7, column=0, sticky="ew", pady=(self._px(10), 0))
+            button.grid(row=0, column=column, padx=(0, gap))
         self.test_selected_push_button = ttk.Button(
-            tests, text="测试所选渠道", command=lambda: self._test_push(single=True)
+            actions, text="测试当前行", command=lambda: self._test_push(single=True)
         )
         self.test_push_button = ttk.Button(
-            tests, text="测试当前范围", command=self._test_push,
+            actions, text="测试发送范围", command=self._test_push,
         )
-        self.test_selected_push_button.grid(row=0, column=0, padx=(0, self._px(8)))
-        self.test_push_button.grid(row=0, column=1)
-        ttk.Label(
-            parent, textvariable=self.push_test_result_var, style="Muted.TLabel",
-            wraplength=self._px(560), justify=tk.LEFT,
-        ).grid(row=8, column=0, sticky="ew", pady=self._px(10))
+        self.test_selected_push_button.grid(row=0, column=4, padx=(0, gap))
+        self.test_push_button.grid(row=0, column=5, padx=(0, px(16)))
         self.save_push_button = ttk.Button(
-            parent, text="保存推送设置", style="Primary.TButton",
+            actions, text="保存设置", style="Primary.TButton",
             command=self._save_push_settings,
         )
-        self.save_push_button.grid(row=9, column=0, sticky="e", pady=self._px(6))
+        self.save_push_button.grid(row=0, column=6)
 
     def _create_push_selection_images(self) -> Dict[bool, tk.PhotoImage]:
         """Keep checkbox outlines independent of system font glyph fallback."""
@@ -1414,33 +1173,78 @@ class MonitorGui:
             button.configure(state=tk.DISABLED if busy else tk.NORMAL)
         for button in (self.edit_push_button, self.delete_push_button, self.test_selected_push_button):
             button.configure(state=tk.NORMAL if selected and not busy else tk.DISABLED)
-        count = len(self.push_channels) if self.push_mode_var.get() == "all" else sum(
-            channel["id"] in self.push_selected_ids for channel in self.push_channels
-        )
-        self.test_push_button.configure(state=tk.NORMAL if count and not busy else tk.DISABLED)
-
-    def _refresh_push_channels(self) -> None:
-        current_id = self._highlighted_channel_id()
-        self.push_tree.delete(*self.push_tree.get_children())
         use_all = self.push_mode_var.get() == "all"
-        for channel in self.push_channels:
-            included = use_all or channel["id"] in self.push_selected_ids
-            self.push_tree.insert(
-                "", tk.END, iid=channel["id"], image=self.push_selection_images[included], values=(
-                    channel["name"],
-                    CHANNEL_TYPES[channel["type"]], self.push_results.get(channel["id"], "尚未测试"),
-                ),
-            )
-        if current_id and self.push_tree.exists(current_id):
-            self.push_tree.selection_set(current_id)
-            self.push_tree.focus(current_id)
         count = len(self.push_channels) if use_all else sum(
             channel["id"] in self.push_selected_ids for channel in self.push_channels
         )
-        detail = "全部渠道" if use_all else "自选渠道"
-        suffix = "；当前不发送通知" if not count else ""
-        self.push_count_var.set(f"{detail}：{count} / {len(self.push_channels)} 个渠道{suffix}")
+        self.test_push_button.configure(state=tk.NORMAL if count and not busy else tk.DISABLED)
+        summary = f"{count} / {len(self.push_channels)} 个渠道"
+        if not count:
+            summary = f"{summary}，当前不发送通知" if self.push_channels else "当前不发送通知"
+        self.push_count_var.set(summary)
+        if self.monitoring_ui_active:
+            hint = "停止监控后可修改渠道。"
+        elif not self.push_channels or self.testing_push:
+            hint = ""
+        elif use_all:
+            hint = "下次启动监控时向全部渠道发送通知。"
+        else:
+            hint = "点“发送”列或按空格勾选，启动监控时生效。"
+        self.push_hint.configure(text=hint)
+
+    def _refresh_push_channels(self, *, reveal_id: str = "") -> None:
+        tree = self.push_tree
+        current_id = reveal_id or self._highlighted_channel_id()
+        removed = set(tree.get_children()) - {item["id"] for item in self.push_channels}
+        if removed:
+            tree.delete(*removed)
+        use_all = self.push_mode_var.get() == "all"
+        for channel in self.push_channels:
+            channel_id = channel["id"]
+            included = use_all or channel_id in self.push_selected_ids
+            if not tree.exists(channel_id):
+                tree.insert("", tk.END, iid=channel_id)
+            tree.item(
+                channel_id, image=self.push_selection_images[included],
+                values=(channel["name"], CHANNEL_TYPES[channel["type"]],
+                        self.push_results.get(channel_id, "尚未测试")),
+            )
+        if current_id and tree.exists(current_id):
+            tree.selection_set(current_id)
+            tree.focus(current_id)
+            if tree.winfo_ismapped():
+                tree.see(current_id)
+        empty = not self.push_channels
+        if empty != bool(self.push_empty.winfo_manager()):
+            self._set_push_empty(empty)
+        # A saved/test summary belongs to the previous draft. Row results remain historical.
+        self.push_test_result_var.set("")
         self._refresh_push_controls()
+
+    def _set_push_empty(self, empty: bool) -> None:
+        self.push_tree.configure(height=2 if empty else 6)
+        self.add_push_button.configure(style="Primary.TButton" if empty else "TButton")
+        self.save_push_button.configure(style="TButton" if empty else "Primary.TButton")
+        for button in (self.edit_push_button, self.delete_push_button,
+                       self.test_selected_push_button, self.test_push_button):
+            if empty:
+                button.grid_remove()
+            else:
+                button.grid()
+        if empty:
+            self.push_empty.place(relx=0.5, rely=0.65, anchor=tk.CENTER)
+        else:
+            self.push_empty.place_forget()
+
+    def _on_push_double_click(self, event: tk.Event) -> str:
+        tree = self.push_tree
+        if not self._push_busy() and tree.identify_region(event.x, event.y) == "cell":
+            channel_id = tree.identify_row(event.y)
+            if channel_id:
+                tree.selection_set(channel_id)
+                tree.focus(channel_id)
+                self._edit_push_channel()
+        return "break"
 
     def _on_push_click(self, event: tk.Event) -> Optional[str]:
         channel_id = self.push_tree.identify_row(event.y)
@@ -1507,9 +1311,7 @@ class MonitorGui:
         candidate["channels"] = channels
         self.push_channels = normalize_push_config(candidate)["channels"]
         self.push_results.pop(channel["id"], None)
-        self._refresh_push_channels()
-        self.push_tree.selection_set(channel["id"])
-        self._refresh_push_controls()
+        self._refresh_push_channels(reveal_id=channel["id"])
 
     def _delete_push_channel(self) -> None:
         if self._push_busy():
@@ -1656,38 +1458,23 @@ class MonitorGui:
 
     def _refresh_streamer_views(self) -> None:
         current_id = self.selected_streamer_id
-        for tree in (self.streamer_tree, self.status_tree):
-            for item in tree.get_children():
-                tree.delete(item)
+        self.streamer_tree.delete(*self.streamer_tree.get_children())
+        self.overview.reset()
         for entry in self.entries:
-            streamer_id = entry["id"]
-            state, name, platform, last_check, detail = self._streamer_row_values(entry)
-            self.streamer_tree.insert(
-                "", tk.END, iid=streamer_id, values=(status_text(state), platform, name)
-            )
-            self.status_tree.insert(
-                "",
-                tk.END,
-                iid=streamer_id,
-                values=(
-                    status_text(state),
-                    platform,
-                    name,
-                    last_check,
-                    detail,
-                ),
-                tags=(state,),
-            )
+            key = entry["id"]
+            self.streamer_tree.insert("", tk.END, iid=key)
+            self._write_streamer_row(entry)
         self.streamer_count_label.configure(text=f"{len(self.entries)} 个")
-        if current_id and self.streamer_tree.exists(current_id):
-            self.streamer_tree.selection_set(current_id)
+        self.overview.apply_filter()
+        if current_id and current_id in self.status_tree.get_children():
             self.status_tree.selection_set(current_id)
             self.status_tree.focus(current_id)
-        elif self.entries:
-            first_id = self.entries[0]["id"]
-            self.streamer_tree.selection_set(first_id)
-            self.streamer_tree.focus(first_id)
-            self._on_streamer_selected()
+            self.status_tree.see(current_id)
+        if self.status_tree.selection():
+            self._on_status_selection_changed()
+        elif not self.entries:
+            self.remove_button.configure(state=tk.DISABLED)
+            self.streamer_id_var.set("新增后自动生成")
 
     def _streamer_row_values(self, entry: Mapping[str, Any]):
         streamer_id = str(entry["id"])
@@ -1707,14 +1494,14 @@ class MonitorGui:
         )
         detail = compact_ui_text(
             runtime.get("last_error")
-            or runtime.get("method")
+            or METHOD_LABELS.get(runtime.get("method"), runtime.get("method"))
             or ("已停用" if not entry.get("enabled", True) else "等待首次检测"),
             160,
         )
         if runtime.get("next_retry"):
-            detail += f" | 下次重试 {runtime['next_retry']}"
+            detail += f"  ·  下次重试 {runtime['next_retry']}"
         if runtime.get("notification_status"):
-            detail += f" | {runtime['notification_status']}"
+            detail += "  ·  " + compact_ui_text(runtime["notification_status"], 160)
         platform = gui_platform_name(
             str(runtime.get("platform") or entry.get("platform") or "douyin")
         )
@@ -1726,17 +1513,21 @@ class MonitorGui:
         )
         if entry is None:
             return
+        self._write_streamer_row(entry)
+        self.overview.apply_filter()
+        if self.status_tree.selection() == (streamer_id,):
+            self._show_selection_summary(streamer_id)
+
+    def _write_streamer_row(self, entry: Mapping[str, Any]) -> None:
         state, name, platform, last_check, detail = self._streamer_row_values(entry)
-        if self.streamer_tree.exists(streamer_id):
-            self.streamer_tree.item(
-                streamer_id, values=(status_text(state), platform, name)
-            )
-        if self.status_tree.exists(streamer_id):
-            self.status_tree.item(
-                streamer_id,
-                values=(status_text(state), platform, name, last_check, detail),
-                tags=(state,),
-            )
+        values = (status_text(state), platform, name)
+        self.streamer_tree.item(entry["id"], values=values)
+        self.overview.put(entry["id"], state, (*values, last_check, detail))
+
+    def _show_selection_summary(self, key: str) -> None:
+        title = compact_ui_text(self.runtime_by_id.get(key, {}).get("title"), 160)
+        notification = compact_ui_text(self.runtime_by_id.get(key, {}).get("notification_status"), 160)
+        self.overview.show_selection(key, title, notification, self.streamer_logs.get(key))
 
     def _on_status_tree_double_click(self, event) -> None:
         streamer_id = self.status_tree.identify_row(event.y)
@@ -1750,10 +1541,14 @@ class MonitorGui:
         selection = self.status_tree.selection()
         if selection:
             streamer_id = selection[0]
-            if self.streamer_tree.exists(streamer_id):
+            self._show_selection_summary(streamer_id)
+            if self.streamer_tree.exists(streamer_id) and self.streamer_tree.selection() != selection:
                 self.streamer_tree.selection_set(streamer_id)
                 self.streamer_tree.focus(streamer_id)
-            self._on_streamer_selected()
+                self.streamer_tree.see(streamer_id)
+                self._on_streamer_selected()
+        else:
+            self._show_selection_summary("")
         self._update_stop_selected_button()
 
     def _update_stop_selected_button(self) -> None:
@@ -1767,6 +1562,7 @@ class MonitorGui:
         runtime = self.runtime_by_id.get(selection[0], {}) if selection else {}
         can_stop = bool(
             running
+            and not self.stopping
             and runtime
             and not runtime.get("suspended", False)
             and runtime.get("status") != "stopped"
@@ -1856,7 +1652,7 @@ class MonitorGui:
         ).pack(anchor="w")
         ttk.Label(
             content,
-            text=f"{platform} · 当前监控会话日志，停止后仍可查看。",
+            text=f"{platform} · 本次监控日志",
             style="Muted.TLabel",
         ).pack(anchor="w", pady=(self._px(3), self._px(10)))
 
@@ -1864,10 +1660,9 @@ class MonitorGui:
             content,
             wrap=tk.WORD,
             font=self.fonts["body"],
-            background="#fbfbfb",
+            background=COLORS["canvas"],
             foreground=COLORS["text"],
-            borderwidth=1,
-            relief=tk.SOLID,
+            borderwidth=0,
             padx=self._px(10),
             pady=self._px(8),
         )
@@ -1901,11 +1696,17 @@ class MonitorGui:
         text.see(tk.END)
         log_window["has_logs"] = bool(lines)
 
+    def _refresh_activity(self) -> None:
+        self._activity_job = None
+        self.overview.show_activity(self.streamer_logs.get(self.overview.current))
+
     def _append_streamer_log(self, streamer_id: str, message: Any) -> None:
         was_full = (
             self.streamer_logs.count(streamer_id) >= self.streamer_logs.max_lines
         )
         line = self.streamer_logs.append(streamer_id, message)
+        if self.overview.current == streamer_id and self._activity_job is None:
+            self._activity_job = self.root.after_idle(self._refresh_activity)
         log_window = self.streamer_log_windows.get(streamer_id)
         if not log_window:
             return
@@ -1950,13 +1751,22 @@ class MonitorGui:
         self.streamer_log_handler = None
 
     def _new_streamer(self) -> None:
+        if self.monitoring_ui_active or self.testing_push:
+            return
         self.selected_streamer_id = ""
+        self.editor_title.configure(text="新增主播")
+        for tree in (self.status_tree, self.streamer_tree):
+            tree.selection_remove(*tree.selection())
+            tree.focus("")
+        self.remove_button.configure(state=tk.DISABLED)
+        self._update_stop_selected_button()
         self.streamer_id_var.set("新增后自动生成")
         self.streamer_label_var.set("")
         self.streamer_url_var.set("")
         self.streamer_enabled_var.set(True)
         self.notebook.select(1)
-        self.label_entry.focus_set()
+        self.detail_canvas.yview_moveto(0)
+        self.url_entry.focus_set()
 
     def _on_streamer_selected(self, _event=None) -> None:
         selection = self.streamer_tree.selection()
@@ -1967,14 +1777,20 @@ class MonitorGui:
         if entry is None:
             return
         self.selected_streamer_id = streamer_id
+        self.editor_title.configure(text="编辑主播")
         self.streamer_id_var.set(streamer_id)
         self.streamer_label_var.set(entry.get("label", ""))
         self.streamer_url_var.set(entry["url"])
         self.streamer_enabled_var.set(entry.get("enabled", True))
+        if not self.monitoring_ui_active and not self.testing_push:
+            self.remove_button.configure(state=tk.NORMAL)
         if self.status_tree.exists(streamer_id):
+            if streamer_id not in self.status_tree.get_children():
+                self.overview.clear_filter()
             if self.status_tree.selection() != (streamer_id,):
                 self.status_tree.selection_set(streamer_id)
             self.status_tree.focus(streamer_id)
+            self.status_tree.see(streamer_id)
         self._update_stop_selected_button()
 
     def _update_streamer_platform(self, *_args: Any) -> None:
@@ -2020,6 +1836,7 @@ class MonitorGui:
         self.entries = list(self.config["streamers"])
         self.selected_streamer_id = entry["id"]
         self.streamer_id_var.set(entry["id"])
+        self.overview.clear_filter()
         self._refresh_streamer_views()
         self._set_global_status("stopped", "主播配置已保存")
 
@@ -2061,8 +1878,7 @@ class MonitorGui:
         if getattr(self, "channel_editor", None) is not None:
             self.channel_editor.lift()
             return False
-        if self.service_thread and self.service_thread.is_alive():
-            self._stop_monitoring()
+        if getattr(self, "monitoring_ui_active", False) or (self.service_thread and self.service_thread.is_alive()):
             return False
         if not self._save_startup_drafts():
             return False
@@ -2105,11 +1921,15 @@ class MonitorGui:
             messagebox.showerror("无法开始监控", str(exc), parent=self.root)
             return False
         self.streamer_logs.clear()
+        self._refresh_activity()
         self.streamer_log_queue = queue.Queue(maxsize=MAX_PENDING_LOG_EVENTS)
         for streamer_id in list(self.streamer_log_windows):
             self._render_streamer_log_window(streamer_id)
         self._attach_streamer_log_handler()
         self._set_running_ui(True)
+        self.runtime_by_id = {}
+        self.overview.clear_filter()
+        self._refresh_streamer_views()
         self._set_global_status("starting", f"正在初始化 {len(active_entries)} 个主播")
 
         def run_service() -> None:
@@ -2126,22 +1946,26 @@ class MonitorGui:
         return True
 
     def _stop_monitoring(self) -> None:
-        if self.service is not None:
-            self._set_global_status("starting", "正在停止监控")
+        if self.service is not None and not self.stopping:
+            self.stopping = True
+            self.stop_selected_button.configure(state=tk.DISABLED)
+            self._set_global_status("stopping", "正在停止监控")
             self.start_button.configure(state=tk.DISABLED)
             self.service.stop()
 
     def _set_running_ui(self, running: bool) -> None:
         self.monitoring_ui_active = bool(running)
+        self.stopping = False
         self.start_button.configure(
             text="停止全部" if running else "开始监控",
+            style="Stop.TButton" if running else "Primary.TButton",
             command=self._stop_monitoring if running else self._start_monitoring,
             state=tk.DISABLED if self.testing_push else tk.NORMAL,
         )
         edit_state = tk.DISABLED if running or self.testing_push else tk.NORMAL
         for widget in (
             self.new_button,
-            self.remove_button,
+            self.overview.new,
             self.label_entry,
             self.url_entry,
             self.enabled_check,
@@ -2152,6 +1976,15 @@ class MonitorGui:
             *self.setting_inputs,
         ):
             widget.configure(state=edit_state)
+        if running:
+            self.editor_hint.grid()
+            self.overview.new.grid_remove()
+        else:
+            self.editor_hint.grid_remove()
+            self.overview.new.grid()
+        if not self.entries:
+            self.overview.empty_action.configure(state=edit_state)
+        self.remove_button.configure(state=edit_state if self.selected_streamer_id else tk.DISABLED)
         self._update_stop_selected_button()
         self._refresh_push_controls()
         self._sync_tray_state()
@@ -2159,13 +1992,27 @@ class MonitorGui:
     def _set_global_status(self, state: str, detail: str) -> None:
         self.global_status_var.set(status_text(state))
         self.global_detail_var.set(detail)
+        self._sync_status_detail()
         color = {
+            "monitoring": COLORS["success"],
+            "stopping": COLORS["warning"],
             "live": COLORS["success"],
             "starting": COLORS["accent"],
             "error": COLORS["danger"],
             "suspended": COLORS["warning"],
         }.get(state, COLORS["muted"])
         self.status_dot.configure(fg=color)
+
+    def _sync_status_detail(self, _event=None) -> None:
+        detail = self.global_detail_var.get()
+        redundant = self.global_status_var.get() == "监控中" and self.notebook.index("current") == 0
+        if redundant or detail in {"监控未启动", "监控已停止", "正在停止监控"}:
+            self.status_detail.grid_remove()
+        else:
+            if self.work_area[2] < self.display_scale * 760:
+                self.status_detail.grid(row=1, column=0, columnspan=2, sticky="e")
+            else:
+                self.status_detail.grid()
 
     def _test_push(self, single: bool = False) -> None:
         if self._push_busy() or self.channel_editor is not None:
@@ -2335,7 +2182,7 @@ class MonitorGui:
             "suspended",
             "streamer_stopped",
         }:
-            if not self.monitoring_ui_active:
+            if not self.monitoring_ui_active or self.stopping:
                 return
             if event_type == "notification" and event.get("delivery_report"):
                 self._display_push_report(event["delivery_report"])
@@ -2347,14 +2194,14 @@ class MonitorGui:
                 if streamer_id:
                     self._refresh_runtime_row(streamer_id)
             runnable = sum(
-                not item.get("suspended", False)
+                not item.get("suspended", False) and not item.get("stopped_by_user", False)
                 for item in self.runtime_by_id.values()
             )
             live = sum(
                 item.get("status") == "live" for item in self.runtime_by_id.values()
             )
             self._set_global_status(
-                "live" if live else "starting",
+                "monitoring",
                 f"{runnable} 个任务运行，{live} 个直播中",
             )
             self._update_stop_selected_button()

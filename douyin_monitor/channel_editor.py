@@ -29,6 +29,8 @@ def configure_channel_editor(
     type_var = tk.StringVar(master=window, value=CHANNEL_TYPES[channel["type"]] if channel else CHANNEL_TYPES["serverchan"])
     name_var = tk.StringVar(master=window, value=channel["name"] if channel else "")
     reveal_var = tk.BooleanVar(master=window, value=False)
+    owner = window.master
+    max_height = min(px(500), owner.winfo_height()) if owner.winfo_viewable() else None
 
     def close() -> None:
         variables.clear()
@@ -36,22 +38,33 @@ def configure_channel_editor(
         window.destroy()
 
     def build(form: ttk.Frame) -> None:
-        form.grid_columnconfigure(1, weight=1)
-        ttk.Label(form, text="渠道类型").grid(row=0, column=0, sticky="w", pady=px(7))
-        type_combo = ttk.Combobox(form, values=tuple(CHANNEL_TYPES.values()), textvariable=type_var, state="readonly")
-        type_combo.grid(row=0, column=1, sticky="ew", padx=px(10))
-        ttk.Label(form, text="渠道名称").grid(row=1, column=0, sticky="w", pady=px(7))
-        ttk.Entry(form, textvariable=name_var).grid(row=1, column=1, sticky="ew", padx=px(10))
-        dynamic = ttk.Frame(form, style="Surface.TFrame")
-        dynamic.grid(row=2, column=0, columnspan=2, sticky="ew")
-        dynamic.grid_columnconfigure(1, weight=1)
+        form.grid_columnconfigure(0, weight=1)
+        inputs = ttk.Frame(form, style="Surface.TFrame")
+        inputs.grid(row=0, column=0, sticky="ew")
+        inputs.grid_columnconfigure(1, weight=1)
+
+        def place_input(row, caption, widget):
+            label = ttk.Label(inputs, text=caption, width=-17)
+            label.grid(row=row, column=0, sticky="w", padx=(0, px(18)))
+            widget.grid(row=row, column=1, sticky="ew", pady=px(6))
+            if widget.winfo_class() == "TEntry":
+                widget.bind("<Return>", lambda _event: save())
+            return label
+
+        type_combo = ttk.Combobox(inputs, values=tuple(CHANNEL_TYPES.values()), textvariable=type_var, state="readonly")
+        place_input(0, "渠道类型", type_combo)
+        place_input(1, "渠道名称", ttk.Entry(inputs, textvariable=name_var))
+        inputs.grid_rowconfigure(2, minsize=px(10))
+        common = inputs.winfo_children()
 
         def render_fields(_event: Any = None) -> None:
-            for child in dynamic.winfo_children():
-                child.destroy()
+            for child in inputs.winfo_children():
+                if child not in common:
+                    child.destroy()
             variables.clear()
             fields.clear()
             entries.clear()
+            reveal_var.set(False)
             provider = next(key for key, label in CHANNEL_TYPES.items() if label == type_var.get())
             config = channel["config"] if channel and channel["type"] == provider else {}
 
@@ -62,26 +75,23 @@ def configure_channel_editor(
                 variable = tk.StringVar(master=window, value=str(value))
                 variables[key] = variable
                 fields[key] = field
-                label = ttk.Label(dynamic, text=field["label"])
-                label.grid(row=row, column=0, sticky="w", pady=px(7))
-                entry = ttk.Entry(dynamic, textvariable=variable, show="●" if field["secret"] and not reveal_var.get() else "")
-                entry.grid(row=row, column=1, sticky="ew", padx=px(10), pady=px(7))
+                entry = ttk.Entry(inputs, textvariable=variable, show="●" if field["secret"] and not reveal_var.get() else "")
                 entries[key] = entry
-                return label
+                return place_input(row, field["label"], entry)
 
             if provider != "serverchan":
-                for row, field in enumerate(CHANNEL_FIELDS[provider]):
+                for row, field in enumerate(CHANNEL_FIELDS[provider], start=3):
                     add_field(row, field, config.get(field["key"], field["default"]))
                 if provider in {"webhook", "bark", "ntfy"}:
                     address_key = "url" if provider == "webhook" else "server_url"
                     warning = ttk.Label(
-                        dynamic, foreground=warning_color, wraplength=px(475),
-                        text="HTTP 明文传输可能暴露凭据和消息内容，建议使用 HTTPS。",
+                        inputs, foreground=warning_color, wraplength=px(475),
+                        text="HTTP 明文传输可能暴露凭据和消息，建议改用 HTTPS。",
                     )
 
                     def update_warning(*_args):
                         if variables[address_key].get().strip().lower().startswith("http://"):
-                            warning.grid(row=len(fields), column=0, columnspan=2, sticky="w")
+                            warning.grid(row=3 + len(fields), column=0, columnspan=2, sticky="w", pady=px(6))
                         else:
                             warning.grid_remove()
 
@@ -91,7 +101,7 @@ def configure_channel_editor(
 
             _, key_field, uid_field = CHANNEL_FIELDS[provider]
             initial = config.get("push_url") or config.get("sendkey", "")
-            add_field(0, {**key_field, "label": "SendKey 或链接"}, initial)
+            add_field(3, {**key_field, "label": "SendKey 或链接"}, initial)
             uid_label = None
 
             def update_uid(*_args):
@@ -99,7 +109,7 @@ def configure_channel_editor(
                 value = variables["sendkey"].get()
                 if needs_legacy_uid(value):
                     if uid_label is None:
-                        uid_label = add_field(1, uid_field, config.get("uid", "") if value == initial else "")
+                        uid_label = add_field(4, uid_field, config.get("uid", "") if value == initial else "")
                 elif uid_label is not None:
                     uid_label.destroy()
                     uid_label = None
@@ -109,10 +119,6 @@ def configure_channel_editor(
 
             variables["sendkey"].trace_add("write", update_uid)
             update_uid()
-            ttk.Label(
-                dynamic, style="Muted.TLabel", wraplength=px(475), justify=tk.LEFT,
-                text="Max 用户粘贴 scx- 开头的 SendKey 即可。\n旧版用户在 Max 开启接管后，可继续使用原密钥或完整推送链接。",
-            ).grid(row=2, column=0, columnspan=2, sticky="w", pady=px(6))
 
             def open_migration():
                 try:
@@ -122,8 +128,17 @@ def configure_channel_editor(
                     pass
                 messagebox.showinfo("旧版迁移", f"请在浏览器中打开 {MIGRATION_URL}", parent=window)
 
-            ttk.Button(dynamic, text="打开官方迁移页面", command=open_migration).grid(
-                row=3, column=0, columnspan=2, sticky="w", pady=px(4),
+            help_row = ttk.Frame(inputs, style="Surface.TFrame")
+            help_row.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(px(10), px(4)))
+            help_row.grid_columnconfigure(0, weight=1)
+            hint = ttk.Label(
+                help_row, style="Muted.TLabel", wraplength=px(350), justify=tk.LEFT,
+                text="Max 密钥以 scx- 开头。\n旧版用户请先在 Max 开启接管。",
+            )
+            hint.grid(row=0, column=0, sticky="ew", padx=(0, px(12)))
+            hint.bind("<Configure>", lambda event: hint.configure(wraplength=event.width))
+            ttk.Button(help_row, text="打开官方迁移页面", style="Action.TButton", command=open_migration).grid(
+                row=0, column=1, sticky="e",
             )
 
         def reveal() -> None:
@@ -153,14 +168,35 @@ def configure_channel_editor(
 
         type_combo.bind("<<ComboboxSelected>>", render_fields)
         render_fields()
-        ttk.Checkbutton(form, text="显示凭据", variable=reveal_var, command=reveal).grid(row=3, column=1, sticky="w", pady=px(8))
-        buttons = ttk.Frame(form, style="Surface.TFrame")
-        buttons.grid(row=4, column=0, columnspan=2, sticky="e", pady=px(10))
-        ttk.Button(buttons, text="取消", style="Primary.TButton", width=10, command=close).grid(row=0, column=0, padx=px(8))
-        ttk.Button(buttons, text="确定", style="Primary.TButton", width=10, command=save).grid(row=0, column=1)
+        ttk.Separator(form).grid(row=1, column=0, sticky="ew", pady=(px(14), px(16)))
+        footer = ttk.Frame(form, style="Surface.TFrame")
+        footer.grid(row=2, column=0, sticky="ew")
+        footer.grid_columnconfigure(0, weight=1)
+        footer.grid_columnconfigure((1, 2), weight=0, uniform="action")
+        ttk.Checkbutton(footer, text="显示凭据", variable=reveal_var, command=reveal).grid(row=0, column=0, sticky="w")
+        ttk.Button(footer, text="取消", style="Action.TButton", width=7, command=close).grid(
+            row=0, column=1, sticky="nsew", padx=(0, px(5)),
+        )
+        ttk.Button(footer, text="确定", style="Primary.TButton", width=7, command=save).grid(
+            row=0, column=2, sticky="nsew", padx=(px(5), 0),
+        )
+        if max_height:
+            # Let Tk size the dialog to each form until the user resizes it.
+            form.bind("<Configure>", lambda e: form.master.configure(height=min(e.height, max_height)), add="+")
+        type_combo.focus_set()
 
-    build_scrollable_form(window, build, padding=px(16))
+    canvas = build_scrollable_form(window, build, padding=px(22))
+    if max_height:
+        window.withdraw()
+        window.geometry("")
+        canvas.configure(width=min(px(550), owner.winfo_width() - px(24)))
+        window.minsize(min(px(440), owner.winfo_width()), min(px(200), max_height))
+        window.update_idletasks()
+        x = owner.winfo_rootx() + max(0, (owner.winfo_width() - window.winfo_reqwidth()) // 2)
+        offset = (owner.winfo_height() - window.winfo_reqheight()) // 2
+        y = owner.winfo_rooty() + max(0, min(offset, owner.winfo_height() - max_height))
+        window.geometry(f"+{x}+{y}")
+        window.deiconify()
     window.protocol("WM_DELETE_WINDOW", close)
     window.bind("<Escape>", lambda _event: close())
     window.grab_set()
-    window.focus_set()

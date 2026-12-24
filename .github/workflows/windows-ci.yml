@@ -23,9 +23,9 @@ jobs:
       - name: Install dependencies
         run: python -m pip install -r requirements-dev.txt
       - name: Tests with coverage
-        run: |
-          python -m coverage run -m pytest -q
-          python -m coverage report
+        run: python -m coverage run -m pytest -q
+      - name: Coverage report
+        run: python -m coverage report
       - name: Ruff
         run: python -m ruff check .
       - name: Compile production modules

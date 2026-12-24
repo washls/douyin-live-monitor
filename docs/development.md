@@ -99,7 +99,7 @@ Windows CI 会在 Python 3.9、3.11 和 3.12 上运行测试、生成覆盖率�
 | [requests](https://github.com/psf/requests) | HTTP 客户端 |
 | [PyInstaller](https://github.com/pyinstaller/pyinstaller) | Windows 可执行文件构建 |
 | [pystray](https://github.com/moses-palmer/pystray) | Windows 任务栏托盘 |
-| [Pillow](https://github.com/python-pillow/Pillow) | 托盘图标绘制 |
+| [Pillow](https://github.com/python-pillow/Pillow) | 应用图标与界面控件绘制 |
 | [Server酱 Max](https://max.ft07.com) | 手机消息推送服务，兼容 Server酱³ |
 
 第三方依赖的许可证说明见 [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)。
