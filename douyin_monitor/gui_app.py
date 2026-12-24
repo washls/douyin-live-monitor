@@ -20,6 +20,7 @@ from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Union
 import monitor
 from .app_icon import load_app_icon, window_icon_png
 from .gui_overview import METHOD_LABELS, Overview
+from .gui_render import paint_widgets, present_page
 from .gui_theme import AutoScrollbar, COLORS, configure_theme, status_lights
 from .application import (
     create_monitor_service,
@@ -390,26 +391,7 @@ class MonitorGui:
         try:
             if self.exiting or self.root.state() not in {"normal", "zoomed"}:
                 return
-            self.root.update_idletasks()
-
-            # A Canvas maps its embedded frame during the next idle pass.
-            # Expose those first, then batch the remaining controls together.
-            def expose(widget: tk.Misc) -> None:
-                widget.event_generate(
-                    "<Expose>", x=0, y=0, width=widget.winfo_width(),
-                    height=widget.winfo_height(), count=0, when="now",
-                )
-
-            def visit(widget: tk.Misc, canvases: bool) -> None:
-                if isinstance(widget, tk.Canvas) == canvases:
-                    expose(widget)
-                for child in widget.winfo_children():
-                    if not isinstance(child, tk.Toplevel) and child.winfo_viewable():
-                        visit(child, canvases)
-
-            for canvases in (True, False):
-                visit(self.root, canvases)
-                self.root.update_idletasks()
+            paint_widgets(self.root)
         except tk.TclError:
             logging.debug("Window closed during frame preparation", exc_info=True)
         finally:
@@ -748,6 +730,8 @@ class MonitorGui:
         pages = []
         for label in ("运行状态", "主播详情", "监控设置", "推送设置"):
             page = ttk.Frame(self.notebook)
+            if IS_WINDOWS:
+                page.bind("<Map>", self._on_page_map, add="+")
             self.notebook.add(page, text=label)
             ttk.Separator(page).pack(fill=tk.X)
             body = ttk.Frame(page)
@@ -769,6 +753,11 @@ class MonitorGui:
         self.settings_canvas = self._build_scrollable_form(settings, self._build_settings_tab, padding=gap)
         self.push_canvas = self._build_scrollable_form(push, self._build_push_tab, padding=gap)
         self._refresh_push_channels()
+
+    def _on_page_map(self, event: tk.Event) -> None:
+        # The main window paints the selected page itself on startup and restore.
+        if self._window_paint_alpha is None and not self.exiting and event.widget.winfo_viewable():
+            present_page(self.notebook)
 
     def _focus_clicked_tab(self, event: tk.Event) -> None:
         # Before Tk's class binding selects the page, keep focus in the tab

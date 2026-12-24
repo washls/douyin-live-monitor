@@ -11,7 +11,7 @@ import pytest
 import requests
 
 import monitor
-from douyin_monitor import gui_app
+from douyin_monitor import gui_app, gui_render, windows_frame
 from douyin_monitor.gui_app import MonitorGui
 from douyin_monitor.push_channels import ChannelResult, DeliveryReport
 from douyin_monitor.streamer_config import save_config_atomic
@@ -1051,3 +1051,77 @@ def test_rounded_button_corners_keep_the_parent_background(app):
     for name in ("Primary.TButton", "Stop.TButton", "TButton", "Filter.TRadiobutton"):
         for state in ((), ("active",), ("active", "focus", "pressed"), ("focus",), ("disabled",)):
             assert style.lookup(name, "background", state) == background, (name, state)
+
+
+@pytest.mark.skipif(not gui_app.IS_WINDOWS, reason="Windows frame presentation")
+def test_switching_tabs_prepares_new_controls_before_returning(app):
+    populate_overview(app)
+    app.show_window()
+    app.root.deiconify()
+    app.root.update()
+    notebook = app.notebook
+    for index, control in (
+        (1, app.label_entry), (2, app.startup_check), (3, app.add_push_button),
+        (0, app.overview.search), (3, app.save_push_button),
+    ):
+        notebook.select(index)
+        assert control.winfo_viewable()
+        first = control.winfo_geometry()
+        app.root.update()
+        assert first == control.winfo_geometry()
+
+
+@pytest.mark.skipif(not gui_app.IS_WINDOWS, reason="Windows frame presentation")
+@pytest.mark.parametrize("editing", [False, True], ids=["new", "edit"])
+def test_channel_dialog_first_frame_includes_fields_and_actions(app, editing):
+    app.show_window()
+    app.root.deiconify()
+    app.root.update()
+    app._open_channel_editor(app.push_channels[0] if editing else None)
+    window = app.channel_editor
+    controls = [w for w in descendants(window) if isinstance(w, (gui_app.ttk.Button, gui_app.ttk.Entry))]
+    assert controls and all(w.winfo_viewable() for w in controls)
+    first = [w.winfo_geometry() for w in (window, *controls)]
+    assert window.attributes("-alpha") == 1.0
+    assert window.grab_current() is window
+    app.root.update()
+    assert first == [w.winfo_geometry() for w in (window, *controls)]
+    window.event_generate("<Escape>")
+    assert app.channel_editor is None
+
+
+@pytest.mark.skipif(not gui_app.IS_WINDOWS, reason="Windows page buffer")
+def test_page_buffer_only_covers_the_active_notebook_during_paint(app, monkeypatch):
+    app.show_window()
+    app.root.deiconify()
+    app.root.update()
+    app.notebook.focus_force()
+    app.root.update()
+    user = windows_frame._user
+    hwnd = windows_frame.w.HWND
+    owner = user.GetAncestor(hwnd(app.root.winfo_id()), 2)
+    monkeypatch.setattr(user, "GetForegroundWindow", lambda: owner)
+    show = Mock(wraps=user.ShowWindow)
+    monkeypatch.setattr(user, "ShowWindow", show)
+    app.notebook.select(2)
+    show.assert_called_once()
+    layer = show.call_args.args[0]
+    assert not user.IsWindow(layer)
+    assert app.root.focus_get() == app.notebook
+    monkeypatch.setattr(user, "GetForegroundWindow", lambda: None)
+    app.notebook.select(3)
+    show.assert_called_once()
+    assert app.add_push_button.winfo_viewable()
+
+
+def test_page_buffer_failure_still_paints_and_releases_resources(monkeypatch):
+    events = []
+
+    def fail(_notebook, cleanup):
+        cleanup.callback(events.append, "release")
+        raise OSError("buffer unavailable")
+
+    monkeypatch.setattr(gui_render, "hold_page", fail)
+    monkeypatch.setattr(gui_render, "paint_widgets", lambda _widget: events.append("paint"))
+    gui_render.present_page(Mock())
+    assert events == ["paint", "release"]

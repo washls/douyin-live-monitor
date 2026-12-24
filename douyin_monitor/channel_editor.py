@@ -9,6 +9,7 @@ import webbrowser
 from tkinter import messagebox, ttk
 from typing import Any, Callable, Dict, Mapping, Optional
 
+from .gui_render import show_dialog
 from .push_config import CHANNEL_FIELDS, CHANNEL_TYPES
 from .serverchan import MIGRATION_URL, input_config, needs_legacy_uid
 
@@ -31,6 +32,9 @@ def configure_channel_editor(
     reveal_var = tk.BooleanVar(master=window, value=False)
     owner = window.master
     max_height = min(px(500), owner.winfo_height()) if owner.winfo_viewable() else None
+
+    if max_height:
+        window.withdraw()
 
     def close() -> None:
         variables.clear()
@@ -187,7 +191,6 @@ def configure_channel_editor(
 
     canvas = build_scrollable_form(window, build, padding=px(22))
     if max_height:
-        window.withdraw()
         window.geometry("")
         canvas.configure(width=min(px(550), owner.winfo_width() - px(24)))
         window.minsize(min(px(440), owner.winfo_width()), min(px(200), max_height))
@@ -196,7 +199,7 @@ def configure_channel_editor(
         offset = (owner.winfo_height() - window.winfo_reqheight()) // 2
         y = owner.winfo_rooty() + max(0, min(offset, owner.winfo_height() - max_height))
         window.geometry(f"+{x}+{y}")
-        window.deiconify()
+        show_dialog(window)
     window.protocol("WM_DELETE_WINDOW", close)
     window.bind("<Escape>", lambda _event: close())
     window.grab_set()
