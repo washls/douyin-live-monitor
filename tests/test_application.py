@@ -127,3 +127,27 @@ def test_legacy_target_migrates_only_for_old_default_config(tmp_path, monkeypatc
         loaded = monitor.load_config(path)
         assert monitor._load_streamer_entries(path, loaded) == []
         assert monitor.load_config(path)["streamers"] == []
+
+
+def test_public_worker_and_defaults_stay_compatible_after_package_move():
+    import monitor
+    from douyin_monitor import config_loader, runtime, worker
+
+    assert monitor.DouyinLiveMonitor is worker.DouyinLiveMonitor
+    assert monitor.MonitorConfigurationError is worker.MonitorConfigurationError
+    assert monitor._default_config() == config_loader._default_config()
+    assert monitor.DEFAULT_CONFIG == runtime.DEFAULT_CONFIG
+    assert monitor.APP_VERSION == runtime.APP_VERSION
+
+
+def test_gui_and_service_do_not_import_cli_in_fresh_process():
+    from pathlib import Path
+    import subprocess
+    import sys
+
+    subprocess.run(
+        [sys.executable, "-c",
+         "import sys, gui_entry; from douyin_monitor import application, gui_app, worker; "
+         "assert 'monitor' not in sys.modules"],
+        cwd=Path(__file__).resolve().parents[1], check=True, timeout=30,
+    )

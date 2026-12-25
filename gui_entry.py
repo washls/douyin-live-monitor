@@ -9,7 +9,7 @@ import sys
 from ctypes import wintypes
 from pathlib import Path
 
-import monitor
+from douyin_monitor.runtime import DEFAULT_CONFIG
 from douyin_monitor.windows_integration import (
     WindowsInstanceGuard,
     show_windows_warning,
@@ -206,7 +206,7 @@ def main(*, force_gui: bool = False) -> None:
     ):
         parser = argparse.ArgumentParser(add_help=False)
         parser.add_argument("--gui", action="store_true")
-        parser.add_argument("--config", default=str(monitor.DEFAULT_CONFIG))
+        parser.add_argument("--config", default=str(DEFAULT_CONFIG))
         parser.add_argument("--debug", action="store_true")
         parser.add_argument("--autostart", action="store_true")
         args, unknown = parser.parse_known_args()
@@ -243,7 +243,9 @@ def main(*, force_gui: bool = False) -> None:
             instance_guard.close()
         return
     _prepare_frozen_cli_console()
-    monitor.main()
+    from monitor import main as run_cli
+
+    run_cli()
 
 
 if __name__ == "__main__":

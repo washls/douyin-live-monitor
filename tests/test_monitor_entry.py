@@ -226,7 +226,7 @@ def test_logging_failure_shows_warning_and_keeps_output(monkeypatch, capsys):
     root = logging.getLogger()
     monkeypatch.setattr(root, "handlers", [])
     monkeypatch.setattr(root, "level", logging.WARNING)
-    monkeypatch.setattr(monitor, "RotatingFileHandler", Mock(side_effect=PermissionError()))
+    monkeypatch.setattr(monitor.runtime, "RotatingFileHandler", Mock(side_effect=PermissionError()))
     try:
         monitor.setup_logging()
         logging.getLogger("douyin_monitor").error("still visible")

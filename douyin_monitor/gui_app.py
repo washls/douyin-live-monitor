@@ -17,7 +17,8 @@ from tkinter import font as tkfont, messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
 from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Union
 
-import monitor
+from . import gui_session, runtime
+from .config_loader import load_config
 from .app_icon import load_app_icon, window_icon_png
 from .gui_overview import METHOD_LABELS, Overview
 from .gui_render import paint_widgets, present_page
@@ -28,7 +29,7 @@ from .application import (
     load_streamer_entries,
 )
 from .monitor_service import MonitorService
-from .notifier import ServerChanNotifier
+from .gui_settings import settings_snapshot, validate_gui_settings as validate_gui_settings
 from .platform_clients import infer_platform, platform_name, validate_platform_url
 from .project_info import PROJECT_REPOSITORY_URL, PROJECT_SOURCE_NOTICE
 from .channel_editor import configure_channel_editor
@@ -43,7 +44,6 @@ from .push_config import (
 from .streamer_config import (
     add_streamer,
     enabled_streamers,
-    normalize_app_config,
     remove_streamer,
     save_config_atomic,
     update_streamer,
@@ -252,35 +252,6 @@ def open_project_repository() -> bool:
         return False
 
 
-def validate_gui_settings(values: Mapping[str, Any]) -> Dict[str, Any]:
-    """Validate and normalize settings collected from form controls."""
-    validated = normalize_app_config(values)
-    normalized = {
-        key: validated[key]
-        for key in (
-            "check_interval",
-            "repeat_notify_interval",
-            "max_repeat_notifications",
-            "max_concurrent_checks",
-        )
-    }
-
-    push_url = str(values.get("push_url", "") or "").strip()
-    if push_url:
-        ServerChanNotifier._parse_push_url(push_url)
-    normalized["push_url"] = push_url
-    normalized["sendkey"] = "" if push_url else str(values.get("sendkey", "") or "")
-    normalized["push_uid"] = "" if push_url else str(values.get("push_uid", "") or "")
-    for key in (
-        "notify_on_stream_end",
-        "startup_notify",
-        "enable_daily_intimacy_reminder",
-    ):
-        normalized[key] = validated[key]
-    normalized["close_action"] = validated["close_action"]
-    return normalized
-
-
 class MonitorGui:
     """Windows-oriented light desktop interface."""
 
@@ -299,7 +270,7 @@ class MonitorGui:
         self.autostart_requested = bool(autostart)
         self.instance_guard = instance_guard
         self.tray_factory = tray_factory
-        self.config = monitor.load_config(self.config_path)
+        self.config = load_config(self.config_path)
         self.entries = load_streamer_entries(
             self.config_path, self.config, {}
         )
@@ -349,7 +320,7 @@ class MonitorGui:
         self.root.after(200, self._drain_events)
 
     def _configure_window(self) -> None:
-        self.root.title(f"直播监听器  v{monitor.APP_VERSION}")
+        self.root.title(f"直播监听器  v{runtime.APP_VERSION}")
         self.display_scale = get_display_scale(self.root)
         self.work_area = get_work_area(self.root)
         initial = calculate_window_metrics(
@@ -545,7 +516,7 @@ class MonitorGui:
             self._brand = ImageTk.PhotoImage(load_app_icon(size=px(44)), master=self.root)
             ttk.Label(header, image=self._brand).grid(row=0, column=0, padx=(0, px(9)))
         ttk.Label(header, text="直播监听器", style="Title.TLabel").grid(row=0, column=1)
-        ttk.Label(header, text=f"v{monitor.APP_VERSION}", style="Muted.TLabel").grid(
+        ttk.Label(header, text=f"v{runtime.APP_VERSION}", style="Muted.TLabel").grid(
             row=0, column=2, padx=px(10), pady=(px(5), 0)
         )
         status_box = ttk.Frame(header)
@@ -1333,8 +1304,7 @@ class MonitorGui:
         if self._push_busy():
             return False
         try:
-            candidate = deepcopy(self.config)
-            candidate.update(normalize_push_config(self._push_values()))
+            candidate = settings_snapshot(self.config, push=self._push_values())
             save_config_atomic(self.config_path, candidate)
         except (OSError, ValueError) as exc:
             messagebox.showerror("无法保存推送设置", str(exc), parent=self.root)
@@ -1344,15 +1314,7 @@ class MonitorGui:
         return True
 
     def _startup_candidate(self) -> Dict[str, Any]:
-        values = self._settings_values()
-        values["close_action"] = self.config.get("close_action", "exit")
-        settings = validate_gui_settings(values)
-        for key in ("push_url", "sendkey", "push_uid"):
-            settings.pop(key, None)
-        candidate = deepcopy(self.config)  # Preserve ConfigSnapshot.revision through the modal dialog.
-        candidate.update(settings)
-        candidate.update(normalize_push_config(self._push_values()))
-        return candidate
+        return settings_snapshot(self.config, settings=self._settings_values(), push=self._push_values())
 
     def _save_startup_drafts(self, candidate: Optional[Dict[str, Any]] = None) -> bool:
         try:
@@ -1425,20 +1387,16 @@ class MonitorGui:
     ) -> bool:
         if getattr(self, "testing_push", False):
             return False
-        candidate = deepcopy(self.config)
         previous_autostart = None
         registry_touched = False
         try:
-            values = self._settings_values()
             apply_system_settings = include_system and IS_WINDOWS
-            if not apply_system_settings:
-                values["close_action"] = self.config.get("close_action", "exit")
-            normalized = validate_gui_settings(values)
-            for key in ("push_url", "sendkey", "push_uid"):
-                normalized.pop(key, None)
+            candidate = settings_snapshot(
+                self.config, settings=self._settings_values(), include_window=apply_system_settings,
+            )
             if (
                 apply_system_settings
-                and normalized["close_action"] == "hide_to_tray"
+                and candidate["close_action"] == "hide_to_tray"
                 and not self.tray_available
             ):
                 raise ValueError("任务栏托盘当前不可用，无法启用隐藏到托盘")
@@ -1457,7 +1415,6 @@ class MonitorGui:
                     return False
                 written = set_autostart_enabled(enable, self.config_path, expected=previous_autostart)
                 registry_touched = True
-            candidate.update(normalized)
             save_config_atomic(self.config_path, candidate)
         except (OSError, ValueError) as exc:
             rollback_error = ""
@@ -1629,19 +1586,7 @@ class MonitorGui:
             return
         self.stop_selected_button.configure(state=tk.DISABLED)
 
-        def stop_selected() -> None:
-            service = self.service
-            stopped = bool(service and service.stop_streamer(streamer_id))
-            if not stopped:
-                self.event_queue.put(
-                    {"type": "streamer_stop_failed", "streamer_id": streamer_id}
-                )
-
-        threading.Thread(
-            target=stop_selected,
-            name=f"monitor-stop-{streamer_id}",
-            daemon=True,
-        ).start()
+        gui_session.stop_selected(self.service, streamer_id, self.event_queue.put)
 
     def _show_streamer_log(self, streamer_id: str) -> None:
         existing = self.streamer_log_windows.get(streamer_id)
@@ -1999,16 +1944,7 @@ class MonitorGui:
         self._refresh_streamer_views()
         self._set_global_status("starting", f"正在初始化 {len(active_entries)} 个主播")
 
-        def run_service() -> None:
-            try:
-                success = self.service.run() if self.service else False
-                self.event_queue.put({"type": "service_finished", "success": success})
-            except Exception as exc:
-                self.event_queue.put({"type": "fatal_error", "error": str(exc)})
-
-        self.service_thread = threading.Thread(
-            target=run_service, name="monitor-gui-service", daemon=True
-        )
+        self.service_thread = gui_session.service_thread(self.service, self.event_queue.put)
         self.service_thread.start()
         return True
 
@@ -2384,14 +2320,14 @@ def run_gui(
     instance_guard: Optional[WindowsInstanceGuard] = None,
 ) -> None:
     """Create and run the desktop application."""
-    monitor.setup_logging(verbose=debug)
+    runtime.setup_logging(verbose=debug)
     enable_windows_high_dpi()
     root = tk.Tk()
     root.withdraw()
     try:
         app = MonitorGui(
             root,
-            config_path or monitor.DEFAULT_CONFIG,
+            config_path or runtime.DEFAULT_CONFIG,
             debug=debug,
             autostart=autostart,
             instance_guard=instance_guard,
@@ -2400,7 +2336,7 @@ def run_gui(
         messagebox.showerror("无法启动程序", str(exc), parent=root)
         root.destroy()
         return
-    if monitor.log_file_unavailable():
+    if runtime.log_file_unavailable():
         messagebox.showwarning("无法写入日志文件", "监控可以继续运行，日志仅在本次运行中可见。", parent=root)
     app.show_window()
     if not autostart:

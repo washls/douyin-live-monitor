@@ -6,7 +6,6 @@ import logging
 import os
 import re
 import socket
-import sys
 import time
 import threading
 from dataclasses import dataclass
@@ -17,6 +16,7 @@ from urllib.parse import unquote, urljoin, urlparse
 
 import requests
 from requests.adapters import HTTPAdapter
+from .runtime import BASE_DIR
 from .douyin_evidence import (
     api_success, first_room_number, profile_identity, read_user, room_identity, room_number, room_state,
 )
@@ -244,19 +244,8 @@ def compact_log_preview(value: Any, limit: int = 240) -> str:
     """Return a bounded single-line preview for persistent and GUI logs."""
     return " ".join(str(value or "").split())[:limit].rstrip()
 
-def _get_runtime_dir() -> str:
-    """Get the directory for runtime writable files (debug_dumps, etc.).
 
-    When frozen, use the directory next to the .exe.
-    When running as script, use the script's directory.
-    """
-    if getattr(sys, 'frozen', False):
-        return os.path.dirname(os.path.abspath(sys.executable))
-    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-
-
-# Runtime writable directory
-RUNTIME_DIR = _get_runtime_dir()
+RUNTIME_DIR = str(BASE_DIR)
 DEBUG_DIR = os.path.join(RUNTIME_DIR, "debug_dumps")
 
 

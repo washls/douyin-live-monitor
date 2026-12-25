@@ -11,7 +11,7 @@ from .push_channels import (
     DeliveryReport, PushDispatcher, PushMessage, ServerChanChannel, create_push_channel, markdown_to_text,
 )
 from .serverchan import parse_target
-from .push_config import channel_issues
+from .push_config import channel_issues, selected_channels
 
 logger = logging.getLogger(__name__)
 
@@ -480,3 +480,13 @@ class MultiChannelNotifier(NotificationFormatter):
 
     def __exit__(self, *_args):
         self.close()
+
+
+def create_notifier(
+    config: Mapping[str, Any], *, dispatcher=None, on_report=None, cancelled=None,
+) -> MultiChannelNotifier:
+    """Create a notification client from normalized application config."""
+    return MultiChannelNotifier(
+        selected_channels(config), dispatcher=dispatcher,
+        on_report=on_report, cancelled=cancelled,
+    )

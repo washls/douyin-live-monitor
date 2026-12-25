@@ -230,7 +230,6 @@ def test_remote_text_is_single_line_and_bounded():
 def assert_scaled_layout_controls_remain_accessible(root, path, streamer_id, monkeypatch):
     monkeypatch.setattr(gui_app, "IS_WINDOWS", False)
     monkeypatch.setattr(gui_app, "get_autostart_snapshot", lambda: None)
-    monkeypatch.setattr(gui_app.monitor, "load_monitor_state", lambda: {})
     for work_size, scale in (
         ((1920, 1040), 1.0), ((1366, 728), 1.25), ((1366, 728), 2.0)
     ):
@@ -804,8 +803,8 @@ def test_gui_warns_when_log_cannot_be_created_and_still_opens(monkeypatch, tmp_p
     monkeypatch.setattr(gui_app.tk, "Tk", lambda: root)
     monkeypatch.setattr(gui_app, "enable_windows_high_dpi", lambda: None)
     monkeypatch.setattr(gui_app, "MonitorGui", Mock(return_value=app))
-    monkeypatch.setattr(monitor, "setup_logging", lambda **kw: None)
-    monkeypatch.setattr(monitor, "log_file_unavailable", lambda: True)
+    monkeypatch.setattr(gui_app.runtime, "setup_logging", lambda **kw: None)
+    monkeypatch.setattr(gui_app.runtime, "log_file_unavailable", lambda: True)
     warning = Mock()
     monkeypatch.setattr(gui_app.messagebox, "showwarning", warning)
     gui_app.run_gui(tmp_path / "config.json")

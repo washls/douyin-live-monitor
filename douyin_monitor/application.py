@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 
@@ -10,55 +9,10 @@ from .douyin_client import DouyinAccess, DouyinClient
 from .platform_clients import DouyinAdapter
 from .room_cache import RoomCache
 from .monitor_service import EventCallback, MonitorService
-from .notifier import MultiChannelNotifier, PushDispatcher, ServerChanNotifier
-from .push_config import selected_channels
-from .streamer_config import (
-    migrate_legacy_streamer,
-    normalize_app_config,
-    normalize_streamers,
-    save_config_atomic,
-)
-
-
-logger = logging.getLogger(__name__)
-
-
-def create_notifier(
-    config: Mapping[str, Any], *, dispatcher=None, on_report=None, cancelled=None,
-) -> MultiChannelNotifier:
-    """Create a notification client from normalized application config."""
-    return MultiChannelNotifier(
-        selected_channels(config), dispatcher=dispatcher,
-        on_report=on_report, cancelled=cancelled,
-    )
-
-
-def load_streamer_entries(
-    config_path: Path,
-    config: dict[str, Any],
-    legacy_state: Mapping[str, Any],
-) -> list[dict[str, Any]]:
-    """Normalize configured streamers and migrate the legacy target once."""
-    legacy_schema = "streamers" not in config
-    normalized_config = normalize_app_config(config)
-    config_changed = normalized_config != config
-    config.clear()
-    config.update(normalized_config)
-    entries, changed = normalize_streamers(config)
-    changed = changed or config_changed
-    migrated = False
-    if legacy_schema and legacy_state.get("target_url"):
-        try:
-            migrated = migrate_legacy_streamer(config, legacy_state)
-            entries, normalized = normalize_streamers(config)
-            changed = changed or migrated or normalized
-        except ValueError as exc:
-            logger.warning("旧版主播记录无效，已跳过迁移: %s", exc)
-    if changed:
-        save_config_atomic(config_path, config)
-    if migrated:
-        logger.info("已将上次监控的主播迁移到多主播配置")
-    return entries
+from .notifier import PushDispatcher, ServerChanNotifier, create_notifier
+from .worker import DouyinLiveMonitor
+from .config_loader import load_streamer_entries as load_streamer_entries
+from .streamer_config import normalize_app_config
 
 
 def create_monitor_worker(
@@ -72,8 +26,6 @@ def create_monitor_worker(
     quiet: bool = False,
 ):
     """Create one notification-state worker without importing a UI module."""
-    from monitor import DouyinLiveMonitor
-
     return DouyinLiveMonitor(
         dict(config),
         target_url=str(entry["url"]),

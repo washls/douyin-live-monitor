@@ -183,7 +183,7 @@ class MonitorControlTests(unittest.TestCase):
         live_monitor.notifier = Mock()
         info = {"nickname": "示例主播", "room_id": "200000001", "title": "示例直播",
                 "live_url": "https://www.douyin.com/user/synthetic_user"}
-        with patch("monitor.datetime") as clock:
+        with patch("douyin_monitor.worker.datetime") as clock:
             clock.now.return_value = datetime(2026, 10, 3, 23, 57)
             live_monitor._check_daily_intimacy_reminder(info)
             live_monitor._check_daily_intimacy_reminder(info)
@@ -301,7 +301,7 @@ class MonitorControlTests(unittest.TestCase):
         live_monitor.notifier = Mock()
         live_monitor.notifier.clone.return_value = Mock()
 
-        with patch("monitor.MonitorService") as service_class:
+        with patch("douyin_monitor.worker.MonitorService") as service_class:
             live_monitor.run()
 
         service_class.return_value.run.assert_called_once_with()
@@ -362,7 +362,7 @@ class MonitorControlTests(unittest.TestCase):
 
         with TemporaryDirectory() as temp_dir, patch(
             "monitor.load_monitor_state", return_value=legacy
-        ), patch("douyin_monitor.application.logger.info") as log_info:
+        ), patch("douyin_monitor.config_loader.logger.info") as log_info:
             entries = _load_streamer_entries(
                 Path(temp_dir) / "config.json", config
             )
@@ -378,7 +378,7 @@ class MonitorControlTests(unittest.TestCase):
 
         with TemporaryDirectory() as temp_dir, patch(
             "monitor.load_monitor_state", return_value=legacy
-        ), patch("douyin_monitor.application.logger.warning") as log_warning:
+        ), patch("douyin_monitor.config_loader.logger.warning") as log_warning:
             entries = _load_streamer_entries(
                 Path(temp_dir) / "config.json", config
             )
@@ -423,7 +423,7 @@ def test_legacy_run_has_one_daily_owner_and_observes_external_stop(monkeypatch):
     clock = Mock()
     clock.now.return_value = datetime(2026, 11, 21, 23, 57, 1)
     monkeypatch.setattr(monitor_service, "datetime", clock)
-    monkeypatch.setattr("monitor.datetime", clock)
+    monkeypatch.setattr("douyin_monitor.worker.datetime", clock)
     services = []
     original = monitor_service.MonitorService.run
 
