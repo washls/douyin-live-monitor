@@ -1,78 +1,90 @@
 <div align="center">
-  <img width="104" src="assets/app_icon.png" alt="直播监听器">
-  <h1>多平台直播监听器</h1>
-  <p>在一个窗口查看多个平台的直播状态。主播开播时，程序会把观看链接发到手机或群聊。</p>
-  <p>无需登录直播平台 · 支持 Windows 托盘运行和开机自启</p>
+  <img src="assets/app_icon.png" width="96" alt="直播监听器图标">
+  <h1>直播监听器</h1>
+  <p>把常看的主播放进同一张名单。开播时，在手机或群聊里点开通知即可观看。</p>
   <p>
-    <strong><a href="https://github.com/washls/douyin-live-monitor/releases/latest">下载 Windows 免安装版</a></strong> ·
+    <strong><a href="https://github.com/washls/douyin-live-monitor/releases/download/v1.9.5/douyin-monitor-v1.9.5.exe">下载 Windows x64 免安装版</a></strong> ·
+    <a href="https://github.com/washls/douyin-live-monitor/releases/tag/v1.9.5">发行说明</a> ·
     <a href="docs/usage.md">使用指南</a> ·
-    <a href="docs/development.md">从源码运行</a> ·
-    <a href="https://github.com/washls/douyin-live-monitor/releases">更新记录</a>
+    <a href="docs/development.md#从源码运行">从源码运行</a>
   </p>
-  <p>源码 v1.9.4 · PolyForm NC 1.0.0 · 仅限非商业用途</p>
+  <p>v1.9.5 · PolyForm NC 1.0.0 · 仅限非商业用途</p>
 </div>
 
 <p align="center">
-  <img src="assets/monitor-status.png" alt="运行状态示例，8 位主播中有 3 位正在直播，右侧显示选中主播的检测结果、推送和最近动态">
+  <img src="assets/monitor-status.png" alt="运行状态页。左侧 8 位主播中有 3 位正在直播，1 位等待重试。右侧显示所选主播的直播标题、推送结果和最近动态。">
   <br>
-  <em>v1.9.4 源码界面预览。选中主播查看最近动态，双击打开完整日志。</em>
+  <em>选中一位主播查看推送结果，双击打开完整日志。图中的主播昵称、直播标题和推送记录均为虚构示例。</em>
 </p>
 
-## 快速开始
+## 第一次使用
 
-1. **运行程序**　下载并双击 Windows 正式版 [douyin-monitor-v1.9.3.exe](https://github.com/washls/douyin-live-monitor/releases/download/v1.9.3/douyin-monitor-v1.9.3.exe)，无需安装 Python。
-2. **添加主播**　点击「新增主播」，粘贴[主播链接](#支持的平台与链接)。程序会自动识别平台，确认无误后点击「保存主播」。
-3. **设置提醒（可选）**　在「推送设置」中点击「新增渠道」，按[渠道说明](docs/usage.md#配置接收渠道)填写信息，点击「确定」后[测试并保存](#选择推送渠道)。跳过这一步也能查看直播状态。
-4. **开始监控**　点击右上角的「开始监控」，在「运行状态」中查看各主播的检测结果。
+1. **打开程序**　把 `douyin-monitor-v1.9.5.exe` 放进一个可写文件夹，双击运行。无需安装 Python，也无需登录直播平台。
+2. **添加主播**　点击「新增主播」，粘贴下表中的一种链接。核对自动识别的平台，填写方便记忆的名称，点击「保存主播」。
+3. **选择提醒方式**　要接收通知，先在「推送设置」中[添加并测试渠道](#把提醒发到手机或群聊)。只想在电脑上看状态，可以跳过这一步。
+4. **开始监控**　点击右上角的「开始监控」。没有设置渠道时，确认继续即可。
 
-想在关闭窗口后继续监控？打开「监控设置」，在「窗口与系统」中选择「隐藏到任务栏托盘」，点击「保存设置」。
+想让程序在后台运行？在「监控设置」的「窗口与系统」中选择「隐藏到任务栏托盘」，点击「保存设置」。此后关闭窗口会继续监控。要彻底退出，请在托盘菜单中选择「退出程序」。
 
-## 支持的平台与链接
+## 可以粘贴哪些链接
 
-| 平台 | 链接格式 | 说明 |
+| 平台 | 链接示例 | 使用提示 |
 | --- | --- | --- |
-| 抖音 | `https://live.douyin.com/房间号` | 也支持主播主页和分享短链，粘贴时只保留网址 |
-| 哔哩哔哩 | `https://live.bilibili.com/房间号` | 支持短房间号 |
-| 虎牙 | `https://www.huya.com/房间号` | 房间号可替换为别名 |
-| 斗鱼 | `https://www.douyu.com/房间号` | 支持别名，轮播不会触发开播提醒 |
-| 快手（实验性） | `https://live.kuaishou.com/u/主播标识` | 匿名访问可能受限 |
+| 抖音 | `https://live.douyin.com/房间号` | 主播主页、分享短链。分享文案只需复制网址 |
+| 哔哩哔哩 | `https://live.bilibili.com/房间号` | 短房间号 |
+| 虎牙 | `https://www.huya.com/房间号` | 房间别名 |
+| 斗鱼 | `https://www.douyu.com/房间号` | 房间别名。轮播不会触发开播提醒 |
+| 快手（实验性） | `https://live.kuaishou.com/u/主播标识` | 匿名访问可能受限，至少间隔 60 秒检测 |
 
-暂不支持微信视频号。默认每 30 秒检测一次，快手的检测间隔至少为 60 秒。主播较多或平台限流时，间隔可能延长，短暂开播也可能漏报。
+最多保存 100 位主播，默认每 30 秒检测一次。主播较多或平台限流时，实际间隔会延长，两次检测之间的短暂开播可能漏报。暂不支持微信视频号。
 
-## 选择推送渠道
+## 把提醒发到手机或群聊
 
-支持 Server酱 Max（兼容旧版）、PushPlus、Bark、飞书、钉钉、ntfy 和 Webhook，可同时向多个渠道发送提醒。
+支持 **Server酱 Max**（兼容旧版）、**PushPlus**、**Bark**、**飞书**、**钉钉**、**ntfy** 和 **Webhook**。同一类渠道可以添加多个接收目标。
 
-「全部渠道」会向所有已配置的渠道发送通知。只想发给其中几个，就选「自选渠道」，在「发送」列勾选接收目标。点击「测试发送范围」，确认收到测试消息后点击「保存设置」。正式版 v1.9.3 中的对应按钮为「测试当前范围」和「保存推送设置」。
+1. 在「推送设置」中点击「新增渠道」，按[渠道填写说明](docs/usage.md#配置接收渠道)输入信息，点击「确定」。
+2. 选择「全部渠道」，或切换到「自选渠道」后勾选「发送」列。点击「测试发送范围」，在接收设备上确认收到消息后，再点击「保存设置」。
 
-<p align="center">
-  <img src="assets/push-settings.png" alt="推送设置示例，在六个渠道中勾选了 Server酱 Max、飞书和 ntfy，三个服务均已接收测试请求">
-  <br>
-  <em>示例中，只有手机、飞书群和桌面会收到提醒。两张截图均使用演示数据。</em>
-</p>
+<details>
+  <summary>查看示例图 · 只发给手机、飞书群和桌面</summary>
+  <p><img src="assets/push-settings.png" alt="推送设置页。6 个渠道中勾选了 Server酱 Max、飞书和 ntfy，其余 3 个渠道未勾选。"></p>
+  <p>「服务已接收」表示渠道受理了请求。最终送达情况请在设备上确认。</p>
+</details>
 
-## 什么时候会收到通知
+### 什么时候会收到提醒
 
-- **开播**　首次检测到直播时发送观看链接。此后默认每 10 分钟提醒一次，每场最多追加 3 次。在「监控设置」中将「每场重复上限」（正式版为「最多重复提醒」）设为 `0` 可关闭重复提醒。
-- **下播**　确认下播后发送通知。抖音需要连续两轮确认离线，网络错误或访问受限不会触发下播通知。
-- **检测异常**　异常持续满 15 分钟时提醒一次，恢复后再通知一次。
+| 场景 | 默认行为 |
+| --- | --- |
+| 首次检测到开播 | 发送观看链接。抖音直播间地址还在核对时，先发主播主页，补齐地址后不会重复发开播提醒 |
+| 仍在直播 | 每 10 分钟提醒一次，每场最多追加 3 次。只想收到首条开播提醒，可将「监控设置」里的「每场重复上限」设为 `0` |
+| 确认下播 | 发送下播提醒，可在设置中关闭。抖音需要连续两轮确认离线，网络错误不会被当作下播 |
+| 持续异常 | 异常持续满 15 分钟时提醒一次，恢复后再通知一次。可在「需关注」中查看原因 |
 
-## v1.9.4 源码更新
+[完整通知规则与每日提醒](docs/usage.md#通知规则) · [等待推送、结果未知和未提交](docs/troubleshooting.md#等待推送结果未知和未提交)
 
-- 抖音开播时先核对房主。已确认开播、直达地址待核实时，通知会先附主播主页。同场补齐链接不会重复提醒。分享短链遇到临时错误会自动重试。
-- 推送较慢时，其他主播仍会按计划检测。可发送的开播通知优先，同一主播发往同一渠道的通知保持先后顺序。[查看各类推送结果的含义](docs/troubleshooting.md#等待推送结果未知和未提交)。
-- 取消启动时，两页草稿留在窗口里，原配置不变。保存前会检查文件是否被其他程序改过。切换登录自启配置前会显示原有登记并请你确认。
+## v1.9.5 有哪些变化
 
-Windows 正式版仍为 v1.9.3。要提前使用这些修复，可以[从源码运行](docs/development.md#从源码运行)，也可以[自行构建](docs/development.md#构建与测试) `douyin-monitor-v1.9.4.exe`。
+- **找主播更快**　按 `Ctrl+F` 搜索名称、平台或状态，点击「直播中」或「需关注」缩小范围。选中主播可查看最近五条动态，双击打开完整日志。可单独停止一位主播的本次监控。
+- **慢推送不拖住检测**　等待推送结果时，其他主播照常检测。同一主播发往同一渠道的提醒保持先后顺序。遇到超时等「结果未知」的情况，程序不会自动重发同一事件。
+- **核对抖音直播间**　检测时核对房主身份，分享短链解析遇到临时错误会自动重试。
+- **保护未保存的设置**　保存前会检查配置是否被外部修改，取消启动也会保留当前草稿。
+- **改善 Windows 显示**　修复切换页签、打开渠道编辑窗口时的闪烁，以及小屏幕高缩放下部分内容显示不全的问题。
 
-## 详细文档
+## 升级与回退
 
-- **日常使用**　[推送配置](docs/usage.md#多渠道推送) · [通知规则](docs/usage.md#通知规则) · [托盘与自启](docs/usage.md#使用任务栏托盘和开机自启)
-- **排查问题**　[常见问题](docs/troubleshooting.md#常见问题) · [检测方式](docs/troubleshooting.md#检测方式) · [回退说明](docs/troubleshooting.md#版本回退) · [正式版 v1.9.3](https://github.com/washls/douyin-live-monitor/releases/tag/v1.9.3)
-- **源码运行**　[Windows、Linux 和 macOS 使用说明](docs/development.md)（Python 3.9+） · [配置示例](config.example.json) · [构建与测试](docs/development.md#构建与测试)
+先从托盘退出旧版，备份原目录的 `config.json`。把新版 EXE 和配置副本放进新文件夹，再启动新版。使用开机自启的用户请在新版中重新勾选并保存，因为自启项记录的是 EXE 路径。
 
-[反馈问题](https://github.com/washls/douyin-live-monitor/issues)前请先移除日志和截图中的个人信息、密钥及推送地址。请勿上传 `config.json` 或其备份。
+需要回退时，退出新版，用原目录和备份配置启动 [v1.9.3](https://github.com/washls/douyin-live-monitor/releases/tag/v1.9.3)。[查看回退步骤](docs/troubleshooting.md#版本回退)
+
+## 文档与反馈
+
+- [日常操作](docs/usage.md) · [托盘与开机自启](docs/usage.md#使用任务栏托盘和开机自启) · [常见问题](docs/troubleshooting.md#常见问题)
+- [源码运行与命令行](docs/development.md) · [配置示例](config.example.json) · [构建与测试](docs/development.md#构建与测试) · [历史版本](https://github.com/washls/douyin-live-monitor/releases)
+
+[反馈问题](https://github.com/washls/douyin-live-monitor/issues)时请写明版本、平台和复现步骤。请勿上传配置文件或备份，分享截图和日志前请遮住个人信息、密钥和推送地址。
 
 ## 许可
 
-本项目采用 [PolyForm Noncommercial 1.0.0](LICENSE)，仅限非商业用途。复制、修改或分发时请保留许可证和 [NOTICE](NOTICE) 中的必要声明及官方仓库地址。历史版本适用各自随附的许可证。使用时请遵守各平台及通知服务的条款。详见[第三方许可](THIRD_PARTY_NOTICES.md)与[致谢](docs/development.md#致谢)。
+本项目使用 [PolyForm Noncommercial 1.0.0](LICENSE)，仅限非商业用途。复制、修改或分发时请保留许可证、[NOTICE](NOTICE) 中的必要声明和官方仓库地址。历史版本适用各自随附的许可证。请遵守直播平台和通知服务的使用条款。
+
+[第三方许可](THIRD_PARTY_NOTICES.md) · [致谢](docs/development.md#致谢)

@@ -1,6 +1,35 @@
 # -*- mode: python ; coding: utf-8 -*-
 
 
+import sys
+from pathlib import Path
+from xml.etree import ElementTree
+
+# Use the DPI manifest's assembly version for Explorer's Details tab as well.
+windows_version = None
+if sys.platform == 'win32':
+    from PyInstaller.utils.win32 import versioninfo as vi
+
+    identity = ElementTree.parse(Path(SPECPATH) / 'windows-dpi.manifest').find(
+        '{urn:schemas-microsoft-com:asm.v1}assemblyIdentity'
+    )
+    file_version = identity.attrib['version']
+    parts = tuple(map(int, file_version.split('.')))
+    product_version = file_version.rsplit('.', 1)[0]
+    windows_version = vi.VSVersionInfo(
+        ffi=vi.FixedFileInfo(filevers=parts, prodvers=parts),
+        kids=[
+            vi.StringFileInfo([vi.StringTable('080404B0', [
+                vi.StringStruct('FileDescription', '直播监听器'),
+                vi.StringStruct('FileVersion', file_version),
+                vi.StringStruct('ProductName', '直播监听器'),
+                vi.StringStruct('ProductVersion', product_version),
+                vi.StringStruct('OriginalFilename', f'douyin-monitor-v{product_version}.exe'),
+            ])]),
+            vi.VarFileInfo([vi.VarStruct('Translation', [0x0804, 1200])]),
+        ],
+    )
+
 a = Analysis(
     ['gui_entry.py'],
     pathex=[],
@@ -27,7 +56,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name='douyin-monitor-v1.9.4',
+    name='douyin-monitor-v1.9.5',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -41,5 +70,6 @@ exe = EXE(
     codesign_identity=None,
     entitlements_file=None,
     manifest='windows-dpi.manifest',
+    version=windows_version,
     icon='assets/app_icon.ico',
 )

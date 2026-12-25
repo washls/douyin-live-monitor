@@ -214,10 +214,11 @@ def test_release_version_metadata_is_synchronized():
     readme = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
 
     assert f"name='douyin-monitor-v{version}'" in spec
+    assert 'version=windows_version' in spec
     assert f'version="{version}.0"' in manifest
     assert f"v{version} · PolyForm NC 1.0.0" in readme
-    assert f"douyin-monitor-v{version}.exe" in readme
-    assert f"douyin-monitor-v{version}.exe" in readme
+    assert f"releases/download/v{version}/douyin-monitor-v{version}.exe" in readme
+    assert f"releases/tag/v{version}" in readme
 
 
 def test_windows_tray_dependencies_are_declared():

@@ -60,11 +60,11 @@ python monitor.py --version
 
 `--once` 只巡检一轮，等本轮产生的通知汇总完毕后退出，无需按键。未配置主播、没有已启用的主播或任一启用主播未取得结果时，退出码非零。渠道拒绝或超时不改变检测结果。
 
-给 EXE 传入上述参数时会进入命令行模式。下面使用当前源码构建的文件名，运行正式版时请换成实际下载的文件名。
+在 EXE 所在目录打开 PowerShell，按下列示例运行。若已打开图形界面，请先从托盘退出，再执行单次检测。
 
 ```powershell
-Start-Process -FilePath .\douyin-monitor-v1.9.4.exe -ArgumentList '--once' -NoNewWindow -Wait
-Start-Process -FilePath .\douyin-monitor-v1.9.4.exe -ArgumentList '--list-streamers' -NoNewWindow -Wait
+Start-Process -FilePath .\douyin-monitor-v1.9.5.exe -ArgumentList '--once' -NoNewWindow -Wait
+Start-Process -FilePath .\douyin-monitor-v1.9.5.exe -ArgumentList '--list-streamers' -NoNewWindow -Wait
 ```
 
 正式 EXE 使用 Windows GUI 子系统，PowerShell 直接执行时不会自动等待。使用上面的 `Start-Process` 写法可以让命令行输出留在当前终端，并等待任务结束后再返回提示符。
