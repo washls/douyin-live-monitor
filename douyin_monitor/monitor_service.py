@@ -743,7 +743,7 @@ class MonitorService:
             streamers = self._daily_streamers()
         if not streamers:
             return None
-        return messages.send_daily_intimacy_reminder_for_streamers(streamers=streamers, minute=slot[1])
+        return messages.send_daily_intimacy_reminder_for_streamers(streamers=streamers, minute=slot[1]) or None
 
     def _send_daily_intimacy_reminder(
         self, notifier: Any, today: str, minute: int,

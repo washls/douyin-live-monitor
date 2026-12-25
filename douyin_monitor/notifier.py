@@ -4,7 +4,7 @@ from dataclasses import replace
 import logging
 import re
 import time
-from typing import Any, Dict, Mapping, Optional, Sequence
+from typing import Any, Dict, Generic, Literal, Mapping, Optional, Sequence, TypeVar, Union
 from urllib.parse import urlsplit
 
 from .platform_clients import platform_name
@@ -36,13 +36,21 @@ def _link_label(live_url: str, default: str) -> str:
     return default
 
 
-class NotificationFormatter:
-    """Shared event content for legacy and multi-channel notification clients."""
+_Output = TypeVar("_Output")
+
+
+class NotificationFormatter(Generic[_Output]):
+    """Format events into immutable messages or deliver them synchronously."""
+
+    def send(self, title: str, desp: str = "", tags: Optional[str] = None,
+             short: Optional[str] = None, *, event_type: str = "generic",
+             live_url: str = "") -> _Output:
+        raise NotImplementedError
 
     def send_monitor_alert(
         self, nickname: str, reason: str, duration: int, retrying: bool,
         platform: str = "douyin", live_url: str = "",
-    ) -> bool:
+    ) -> _Output:
         action = "程序将继续自动重试" if retrying else "任务已暂停，请检查后重新开始监控"
         link = f"\n\n[{_link_label(live_url, '主播直播间')}]({live_url})" if live_url else ""
         return self.send(
@@ -53,7 +61,7 @@ class NotificationFormatter:
         )
 
     def send_monitor_recovery(self, nickname: str, duration: int,
-                              platform: str = "douyin", live_url: str = "") -> bool:
+                              platform: str = "douyin", live_url: str = "") -> _Output:
         link = f"\n\n[{_link_label(live_url, '主播直播间')}]({live_url})" if live_url else ""
         return self.send(
             event_type="monitor_recovery", live_url=live_url,
@@ -65,7 +73,7 @@ class NotificationFormatter:
     def send_live_notification(
         self, nickname: str, room_id: str, title: str = "",
         platform: str = "douyin", live_url: str = "",
-    ) -> bool:
+    ) -> _Output:
         """
         Send a formatted "streamer went live" notification.
 
@@ -75,7 +83,7 @@ class NotificationFormatter:
             title: Live stream title (optional)
 
         Returns:
-            True if sent successfully
+            The formatted message or the synchronous delivery result.
         """
         # Build Markdown message
         md_parts = [
@@ -113,7 +121,7 @@ class NotificationFormatter:
     def send_stream_end_notification(
         self, nickname: str, duration: str = "",
         platform: str = "douyin", live_url: str = "",
-    ) -> bool:
+    ) -> _Output:
         """
         Send a "stream ended" notification.
 
@@ -122,7 +130,7 @@ class NotificationFormatter:
             duration: Stream duration (optional)
 
         Returns:
-            True if sent successfully
+            The formatted message or the synchronous delivery result.
         """
         md_parts = [
             "⏹️ **下播提醒**",
@@ -155,7 +163,7 @@ class NotificationFormatter:
         max_repeat: int = 3,
         duration: str = "",
         platform: str = "douyin", live_url: str = "",
-    ) -> bool:
+    ) -> _Output:
         """
         Send a periodic "still live" reminder notification.
 
@@ -168,7 +176,7 @@ class NotificationFormatter:
             duration: How long they've been live
 
         Returns:
-            True if sent successfully
+            The formatted message or the synchronous delivery result.
         """
         md_parts = [
             f"🔴 **仍在直播提醒 ({repeat_count}/{max_repeat})**",
@@ -212,7 +220,7 @@ class NotificationFormatter:
         room_id: str = "",
         title: str = "",
         live_url: str = "",
-    ) -> bool:
+    ) -> _Output:
         """
         Send a daily intimacy refresh reminder at 23:57 / 23:58 / 23:59.
 
@@ -223,7 +231,7 @@ class NotificationFormatter:
             title: Live stream title
 
         Returns:
-            True if sent successfully
+            The formatted message or the synchronous delivery result.
         """
         remaining = 60 - minute  # minutes until midnight reset
 
@@ -274,7 +282,7 @@ class NotificationFormatter:
         self,
         streamers: Sequence[Mapping[str, Any]],
         minute: int,
-    ) -> bool:
+    ) -> Union[_Output, Literal[False]]:
         """Send one daily reminder covering all currently live streamers."""
         live_streamers = [item for item in streamers if item.get("platform", "douyin") == "douyin"]
         if not live_streamers:
@@ -322,12 +330,12 @@ class NotificationFormatter:
             short=f"23:{minute} 亲密度即将刷新，{len(live_streamers)} 位主播直播中",
         )
 
-    def verify_connection(self) -> bool:
+    def verify_connection(self) -> _Output:
         """
         Verify the ServerChan connection by sending a test message.
 
         Returns:
-            True if the test was successful
+            The test message or the synchronous test result.
         """
         return self.send(
             event_type="test", live_url="",
@@ -340,7 +348,8 @@ class NotificationFormatter:
             tags="系统测试",
         )
 
-class ServerChanNotifier(NotificationFormatter):
+
+class ServerChanNotifier(NotificationFormatter[bool]):
     """Compatibility client backed by the same transport as multi-channel delivery."""
 
     def __init__(
@@ -416,7 +425,7 @@ class ServerChanNotifier(NotificationFormatter):
         return result.status == "accepted"
 
 
-class MessageBuilder(NotificationFormatter):
+class MessageBuilder(NotificationFormatter[PushMessage]):
     """Use the same templates for queued messages and synchronous clients."""
 
     def send(self, title: str, desp: str = "", tags: Optional[str] = None,
@@ -442,7 +451,7 @@ def fallback_to_profile(message: PushMessage, profile: str) -> PushMessage:
     return replace(message, live_url=profile, markdown=markdown, text=markdown_to_text(markdown))
 
 
-class MultiChannelNotifier(NotificationFormatter):
+class MultiChannelNotifier(NotificationFormatter[bool]):
     """Reuse notification formatting while broadcasting to selected targets."""
 
     def __init__(self, channels: Sequence[Mapping[str, Any]], *, dispatcher=None,
