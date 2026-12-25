@@ -402,6 +402,9 @@ def main():
     )
     from douyin_monitor.windows_integration import WindowsInstanceGuard
 
+    # argparse can write and exit before setup_logging(), including on a redirected pipe.
+    _configure_console_output(sys.stdout)
+    _configure_console_output(sys.stderr)
     parser = argparse.ArgumentParser(
         description="直播监听器 - 多平台开播监控与多渠道推送通知",
         formatter_class=argparse.RawDescriptionHelpFormatter,

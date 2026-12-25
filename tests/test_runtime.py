@@ -60,6 +60,39 @@ def test_meta_output_to_closed_pipe_needs_no_log_and_still_exits_zero(flag):
                 process.kill()
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows redirected streams use the ANSI code page")
+@pytest.mark.parametrize("closed", [False, True])
+def test_windows_help_uses_utf8_before_logging_even_with_legacy_pipes(closed):
+    # A UTF-8 parent (including a developer shell) must not mask an English Windows pipe.
+    env = dict(os.environ, PYTHONUTF8="0", PYTHONIOENCODING="cp1252:strict")
+    with subprocess.Popen(
+        [sys.executable, "monitor.py", "--help"], cwd=Path(__file__).resolve().parents[1],
+        env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    ) as process:
+        if closed:
+            process.stdout.close()
+            code = process.wait(timeout=15)
+            stdout, stderr = b"", process.stderr.read()
+        else:
+            stdout, stderr = process.communicate(timeout=15)
+            code = process.returncode
+        assert code == 0, stderr
+        assert not stderr
+        if not closed:
+            assert "直播监听器" in stdout.decode("utf-8")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows redirected streams use the ANSI code page")
+def test_windows_argparse_errors_keep_the_original_chinese_argument():
+    result = subprocess.run(
+        [sys.executable, "monitor.py", "--不存在的参数"], cwd=Path(__file__).resolve().parents[1],
+        env=dict(os.environ, PYTHONUTF8="0", PYTHONIOENCODING="cp1252:strict"),
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15,
+    )
+    assert result.returncode == 2
+    assert "--不存在的参数" in result.stderr.decode("utf-8")
+
+
 def test_interactive_commands_stop_without_leaving_a_blocked_reader(monkeypatch):
     import threading
     from collections import deque
