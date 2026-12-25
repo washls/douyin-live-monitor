@@ -392,6 +392,18 @@ class DouyinLiveMonitor:
 
     def run(self) -> None:
         """Delegate the legacy single-worker API to ``MonitorService``."""
+        try:
+            self._run_managed()
+        finally:
+            self._host_service = None
+            self.stop_and_wait()
+
+    def _run_managed(self) -> None:
+        # A borrowed notifier can share its dispatcher with an independent
+        # monitor. Keep its synchronous API, including its cancellation hook.
+        dispatcher = None
+        if isinstance(self.notifier, MultiChannelNotifier) and self.notifier.owns_dispatcher:
+            dispatcher = self.notifier.dispatcher
         service = MonitorService(
             [{
                 "id": "legacy-single",
@@ -408,17 +420,15 @@ class DouyinLiveMonitor:
                 "enable_daily_intimacy_reminder", True
             ),
             service_notifier=self.notifier.clone(),
-            push_dispatcher=self.notifier.dispatcher if isinstance(self.notifier, MultiChannelNotifier) else None,
-            enable_console_stop=True, quiet=getattr(self, "quiet", False),
+            push_dispatcher=dispatcher,
+            owns_workers=False,
+            enable_console_stop=True, quiet=self.quiet,
         )
         self.daily_reminder_managed_externally = True
         self._host_service = service
-        try:
-            if getattr(self, "_stop_event", None) and self._stop_event.is_set():
-                service.stop()
-            service.run()
-        finally:
-            self._host_service = None
+        if self._stop_event.is_set():
+            service.stop()
+        service.run()
 
     def stop(self) -> None:
         """Signal the monitor to stop."""

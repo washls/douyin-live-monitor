@@ -57,8 +57,13 @@ class MonitorService:
         enable_console_stop: bool = False,
         push_dispatcher: Optional[Any] = None,
         quiet: bool = False,
+        *,
+        owns_workers: bool = True,
     ):
         self.quiet = quiet
+        # A legacy single-worker caller supplies the same client on every
+        # retry and owns its lifetime until the entire run returns.
+        self._owns_workers = owns_workers
         self.streamers = [dict(entry) for entry in streamers]
         self.worker_factory = worker_factory
         self.check_interval = int(check_interval)
@@ -336,9 +341,10 @@ class MonitorService:
         with self._lock:
             return list(self._workers)
 
-    @staticmethod
-    def _close_candidate(streamer_id: str, worker: Any) -> None:
+    def _close_candidate(self, streamer_id: str, worker: Any) -> None:
         """Release a worker rejected during preparation."""
+        if not self._owns_workers:
+            return
         stop_and_wait = getattr(worker, "stop_and_wait", None)
         if callable(stop_and_wait):
             run_with_streamer_context(streamer_id, stop_and_wait)
@@ -1246,7 +1252,7 @@ class MonitorService:
         if self._async_notifications:
             self._push_dispatcher.cancel_streamer(streamer_id)
         stop_and_wait = getattr(worker, "stop_and_wait", None)
-        if callable(stop_and_wait):
+        if self._owns_workers and callable(stop_and_wait):
             run_with_streamer_context(streamer_id, stop_and_wait)
         elif worker is not None:
             run_with_streamer_context(streamer_id, worker.stop)
@@ -1263,7 +1269,7 @@ class MonitorService:
             if self._closed:
                 return
             self._closed = True
-            workers = list(self._workers.items())
+            workers = list(self._workers.items()) if self._owns_workers else []
         try:
             for streamer_id, worker in workers:
                 close = getattr(worker, "stop_and_wait", None) or getattr(worker, "close", None)

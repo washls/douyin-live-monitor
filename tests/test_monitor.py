@@ -289,17 +289,11 @@ class MonitorControlTests(unittest.TestCase):
         live_monitor.notifier.send_live_notification.assert_called_once()
 
     def test_run_delegates_to_single_worker_service(self):
-        live_monitor = object.__new__(DouyinLiveMonitor)
-        live_monitor.target_url = "https://www.douyin.com/user/recovering"
-        live_monitor.check_interval = 30
-        live_monitor.config = {
-            "startup_notify": False,
-            "enable_daily_intimacy_reminder": True,
-        }
-        live_monitor.state = MonitorState()
+        live_monitor = DouyinLiveMonitor(
+            {"startup_notify": False, "enable_daily_intimacy_reminder": True},
+            "https://www.douyin.com/user/recovering", client=Mock(), notifier=Mock(),
+        )
         live_monitor.state.streamer_nickname = "恢复主播"
-        live_monitor.notifier = Mock()
-        live_monitor.notifier.clone.return_value = Mock()
 
         with patch("douyin_monitor.worker.MonitorService") as service_class:
             live_monitor.run()
@@ -309,6 +303,8 @@ class MonitorControlTests(unittest.TestCase):
         self.assertEqual(len(args[0]), 1)
         self.assertIs(kwargs["worker_factory"](args[0][0]), live_monitor)
         self.assertTrue(kwargs["enable_console_stop"])
+        self.assertFalse(kwargs["owns_workers"])
+        live_monitor.client.close.assert_called_once_with()
 
     def test_windows_console_is_reconfigured_without_being_closed(self):
         stream = Mock()
@@ -445,3 +441,69 @@ def test_legacy_run_has_one_daily_owner_and_observes_external_stop(monkeypatch):
         if services:
             services[0].stop()
         thread.join(3)
+
+
+def test_legacy_run_reuses_its_worker_after_retryable_preparation_failure(monkeypatch):
+    from douyin_monitor import monitor_service
+
+    recovered = threading.Event()
+
+    class RecoveringClient:
+        attempts = 0
+        close = Mock()
+
+        def resolve(self, url):
+            self.attempts += 1
+            if self.attempts == 1:
+                raise requests.Timeout()
+            return {"target_id": "alice", "url": url}
+
+        def check(self, url):
+            recovered.set()
+            return {"is_live": False}
+
+    monkeypatch.setattr(monitor_service, "retry_delay", lambda *args: 0)
+    client = RecoveringClient()
+    worker = DouyinLiveMonitor({}, "https://www.douyin.com/user/alice", client=client, quiet=True)
+    runner = threading.Thread(target=worker.run)
+    runner.start()
+    try:
+        assert recovered.wait(3), client.attempts
+    finally:
+        worker.stop()
+        runner.join(4)
+    assert not runner.is_alive()
+    assert client.attempts == 2
+    client.close.assert_called_once()
+
+
+def test_legacy_worker_with_a_notifier_clone_cannot_stop_another_owners_dispatcher(monkeypatch):
+    from douyin_monitor.notifier import MultiChannelNotifier
+
+    class Client:
+        def resolve(self, url):
+            return {"target_id": "alice", "url": url}
+
+        def check(self, url):
+            checked.set()
+            return {"is_live": False}
+
+    checked = threading.Event()
+    post = Mock(return_value=Mock(status_code=204))
+    monkeypatch.setattr(requests, "post", post)
+    with MultiChannelNotifier([{
+        "type": "webhook", "id": "test", "name": "local",
+        "config": {"url": "https://example.invalid/sink"},
+    }]) as owner:
+        worker = DouyinLiveMonitor({}, "https://www.douyin.com/user/alice",
+                                   client=Client(), notifier=owner.clone(), quiet=True)
+        runner = threading.Thread(target=worker.run)
+        runner.start()
+        try:
+            assert checked.wait(3)
+        finally:
+            worker.stop()
+            runner.join(4)
+        assert not runner.is_alive()
+        assert owner.send("still available")
+        post.assert_called_once()
