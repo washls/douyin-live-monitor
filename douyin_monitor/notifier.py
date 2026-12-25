@@ -419,7 +419,7 @@ class MultiChannelNotifier(NotificationFormatter):
     """Reuse notification formatting while broadcasting to selected targets."""
 
     def __init__(self, channels: Sequence[Mapping[str, Any]], *, dispatcher=None,
-                 on_report=None, cancelled=None):
+                 on_report=None, cancelled=None, streamer_id: str = ""):
         from copy import deepcopy
 
         self._channel_configs = deepcopy(tuple(channels))
@@ -430,7 +430,7 @@ class MultiChannelNotifier(NotificationFormatter):
         self.owns_dispatcher = dispatcher is None
         self.on_report = on_report
         self.cancelled = cancelled
-        self.streamer_id = ""
+        self.streamer_id = streamer_id
         self.last_report = DeliveryReport("", ())
 
     @property
@@ -440,9 +440,8 @@ class MultiChannelNotifier(NotificationFormatter):
     def clone(self) -> "MultiChannelNotifier":
         cloned = MultiChannelNotifier(
             self._channel_configs, dispatcher=self.dispatcher,
-            on_report=self.on_report, cancelled=self.cancelled,
+            on_report=self.on_report, cancelled=self.cancelled, streamer_id=self.streamer_id,
         )
-        cloned.streamer_id = self.streamer_id
         return cloned
 
     def send(self, title: str, desp: str = "", tags: Optional[str] = None,
@@ -484,9 +483,10 @@ class MultiChannelNotifier(NotificationFormatter):
 
 def create_notifier(
     config: Mapping[str, Any], *, dispatcher=None, on_report=None, cancelled=None,
+    streamer_id: str = "",
 ) -> MultiChannelNotifier:
     """Create a notification client from normalized application config."""
     return MultiChannelNotifier(
         selected_channels(config), dispatcher=dispatcher,
-        on_report=on_report, cancelled=cancelled,
+        on_report=on_report, cancelled=cancelled, streamer_id=streamer_id,
     )

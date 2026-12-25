@@ -14,7 +14,8 @@ from urllib.parse import urljoin, urlparse
 import requests
 from requests.adapters import HTTPAdapter
 
-from .douyin_client import DouyinClient
+from .douyin_client import DouyinAccess, DouyinClient
+from .room_cache import RoomCache
 from .douyin_evidence import DOUYIN_HOSTS, profile_identity
 from .monitor_errors import ProfileLinkError, failure_reason
 
@@ -177,8 +178,10 @@ class DouyinAdapter:
 
     platform = "douyin"
 
-    def __init__(self, debug: bool = False):
-        self.client = DouyinClient(debug=debug)
+    def __init__(self, debug: bool = False, *, access: Optional[DouyinAccess] = None,
+                 room_cache: Optional[RoomCache] = None):
+        self.client = (DouyinClient(debug=debug) if access is None and room_cache is None else
+                       DouyinClient(debug=debug, access=access, room_cache=room_cache))
         self._web_room: tuple[str, str] = ("", "")
 
     def resolve(self, url: str) -> dict[str, Any]:
@@ -582,9 +585,14 @@ _CLIENTS = {
 }
 
 
-def create_platform_client(platform: str, debug: bool = False):
+def create_platform_client(
+    platform: str, debug: bool = False, *,
+    access: Optional[DouyinAccess] = None, room_cache: Optional[RoomCache] = None,
+):
     try:
         client_type = _CLIENTS[platform]
     except KeyError as exc:
         raise ProfileLinkError("暂不支持该直播平台") from exc
+    if platform == "douyin":
+        return client_type(debug=debug, room_cache=room_cache, access=access)
     return client_type(debug=debug)

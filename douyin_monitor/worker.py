@@ -7,7 +7,8 @@ import logging
 import threading
 from typing import Any, Callable, Dict, Optional
 
-from .douyin_client import DouyinClient
+from .douyin_client import DouyinAccess, DouyinClient
+from .room_cache import RoomCache
 from .monitor_errors import ProfileLinkError
 from .monitor_service import LiveStatusUnknownError, MonitorCheckCancelled, MonitorService
 from .monitor_state import MonitorState
@@ -34,10 +35,13 @@ class DouyinLiveMonitor:
         debug: bool = False,
         daily_reminder_managed_externally: bool = False,
         client: Optional[DouyinClient] = None,
-        notifier: Optional[ServerChanNotifier] = None,
+        notifier: Optional[ServerChanNotifier | MultiChannelNotifier] = None,
         clock: Optional[Callable[[], float]] = None,
         platform: str = "",
         quiet: bool = False,
+        *,
+        access: Optional[DouyinAccess] = None,
+        room_cache: Optional[RoomCache] = None,
     ):
         self.quiet = quiet
         self.config = config
@@ -56,11 +60,6 @@ class DouyinLiveMonitor:
         except ValueError as exc:
             raise MonitorConfigurationError(str(exc)) from exc
 
-        # Initialize components
-        self.client = client or create_platform_client(self.platform, debug=debug)
-        self._uses_platform_adapter = client is None or callable(getattr(type(client), "resolve", None))
-        self.notifier = notifier or create_notifier(config)
-
         self.state = MonitorState(clock=clock)
         self._pending_offline = False
         self.state.repeat_notify_interval = config.get(
@@ -72,6 +71,18 @@ class DouyinLiveMonitor:
         self.running = True
         self._stop_event = threading.Event()
         self._check_lock = threading.Lock()
+        self._close_lock = threading.Lock()
+        self._closed = False
+        self._uses_platform_adapter = client is None or callable(getattr(type(client), "resolve", None))
+        self.client = client if client is not None else create_platform_client(
+            self.platform, debug=debug, access=access, room_cache=room_cache,
+        )
+        try:
+            self.notifier = notifier if notifier is not None else create_notifier(config)
+        except Exception:
+            if client is None:
+                self.client.close()
+            raise
         if isinstance(self.notifier, MultiChannelNotifier):
             previous_cancelled = self.notifier.cancelled
             self.notifier.cancelled = lambda: self._stop_event.is_set() or (
@@ -374,8 +385,14 @@ class DouyinLiveMonitor:
 
     def close(self) -> None:
         """Release this worker's HTTP resources after in-flight work ends."""
-        close = getattr(self.client, "close", None)
-        if callable(close):
-            close()
-        if isinstance(self.notifier, MultiChannelNotifier):
-            self.notifier.close()
+        with self._close_lock:
+            if self._closed:
+                return
+            self._closed = True
+        try:
+            close = getattr(self.client, "close", None)
+            if callable(close):
+                close()
+        finally:
+            if isinstance(self.notifier, MultiChannelNotifier) and self.notifier.owns_dispatcher:
+                self.notifier.close()

@@ -253,7 +253,8 @@ class DouyinClient:
     """Client for checking Douyin user live status."""
 
     def __init__(
-        self, headers: Optional[Dict[str, str]] = None, debug: bool = False
+        self, headers: Optional[Dict[str, str]] = None, debug: bool = False, *,
+        room_cache: Optional[RoomCache] = None, access: Optional[DouyinAccess] = None,
     ):
         self._session_headers = dict(headers or DEFAULT_HEADERS)
         self.session = self._build_session()
@@ -270,8 +271,8 @@ class DouyinClient:
         self._resolved_url_cache: Dict[str, str] = {}
         self._profile_html_cache: Dict[str, str] = {}
         self._profile_final_url_cache: Dict[str, str] = {}
-        self.room_cache = RoomCache()
-        self.access = DouyinAccess()
+        self.room_cache = room_cache if room_cache is not None else RoomCache()
+        self.access = access if access is not None else DouyinAccess()
         self._review = _Review()
         self._last_http: tuple[Optional[int], Optional[int]] = (None, None)
         self._monotonic = time.monotonic

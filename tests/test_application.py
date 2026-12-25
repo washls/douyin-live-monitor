@@ -151,3 +151,56 @@ def test_gui_and_service_do_not_import_cli_in_fresh_process():
          "assert 'monitor' not in sys.modules"],
         cwd=Path(__file__).resolve().parents[1], check=True, timeout=30,
     )
+
+
+def test_shared_dispatcher_lifetime_survives_individual_close(monkeypatch):
+    from unittest.mock import Mock
+    from douyin_monitor.notifier import MultiChannelNotifier
+
+    entries = [{"id": key, "url": "https://www.douyin.com/user/" + key} for key in ("a", "b")]
+    service = create_monitor_service(config(), entries)
+    first, second = (service.worker_factory(row) for row in entries)
+    pool = first.notifier.dispatcher
+    assert pool is second.notifier.dispatcher
+    assert isinstance(first.notifier, MultiChannelNotifier) and not first.notifier.owns_dispatcher
+    close_client = Mock(wraps=first.client.close)
+    close_pool = Mock(wraps=pool.close)
+    monkeypatch.setattr(first.client, "close", close_client)
+    monkeypatch.setattr(pool, "close", close_pool)
+    try:
+        first.stop_and_wait()
+        first.close()
+        close_client.assert_called_once()
+        close_pool.assert_not_called()
+        assert first.notifier.cancelled()
+        assert not second.notifier.cancelled()
+        assert not second.notifier.send("empty scope")
+    finally:
+        second.close()
+        service.close()
+        service.close()
+    assert second.notifier.cancelled()
+    close_pool.assert_called_once()
+
+
+def test_failed_assembly_closes_only_resources_it_created(monkeypatch):
+    from unittest.mock import Mock
+    from douyin_monitor import application, worker
+
+    shared = Mock()
+    monkeypatch.setattr(application, "PushDispatcher", lambda: shared)
+    monkeypatch.setattr(application, "MonitorService", Mock(side_effect=ValueError("invalid")))
+    with pytest.raises(ValueError):
+        create_monitor_service(config(), [])
+    shared.close.assert_called_once()
+    owned = Mock()
+    monkeypatch.setattr(worker, "create_platform_client", lambda *a, **kw: owned)
+    monkeypatch.setattr(worker, "create_notifier", Mock(side_effect=ValueError("invalid")))
+    row = {"url": "https://www.douyin.com/user/alice"}
+    with pytest.raises(ValueError):
+        create_monitor_worker(config(), row)
+    owned.close.assert_called_once()
+    external = Mock()
+    with pytest.raises(ValueError):
+        create_monitor_worker(config(), row, client=external)
+    external.close.assert_not_called()

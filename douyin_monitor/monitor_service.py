@@ -87,6 +87,7 @@ class MonitorService:
         self._next_due: Dict[str, float] = {}
         self._executor: Optional[ThreadPoolExecutor] = None
         self._stopped_emitted = False
+        self._closed = False
         self._daily_reminder_date = ""
         self._daily_reminder_minutes_sent: set[int] = set()
         self._daily_reminder_future: Optional[Future] = None
@@ -173,6 +174,14 @@ class MonitorService:
         if not prepared.identity[1]:
             raise ProfileLinkError("无法从主播链接中提取账号，请使用主播主页或直播间链接")
         return prepared
+
+    def is_cancelled(self, streamer_id: str = "") -> bool:
+        if self._stop_event.is_set() or self.exit_requested:
+            return True
+        if not streamer_id:
+            return False
+        with self._lock:
+            return bool(self._runtime.get(streamer_id, {}).get("stopped_by_user"))
 
     def _process_exit_request(self) -> bool:
         """Handle the signal flag at a scheduler safe point, outside critical sections."""
@@ -1097,17 +1106,21 @@ class MonitorService:
         """Stop workers and release their network resources."""
         self.stop()
         with self._lock:
+            if self._closed:
+                return
+            self._closed = True
             workers = list(self._workers.items())
-        for streamer_id, worker in workers:
-            stop_and_wait = getattr(worker, "stop_and_wait", None)
-            if callable(stop_and_wait):
-                run_with_streamer_context(streamer_id, stop_and_wait)
-                continue
-            close = getattr(worker, "close", None)
-            if callable(close):
-                run_with_streamer_context(streamer_id, close)
-        if self._push_dispatcher is not None:
-            self._push_dispatcher.close()
+        try:
+            for streamer_id, worker in workers:
+                close = getattr(worker, "stop_and_wait", None) or getattr(worker, "close", None)
+                if callable(close):
+                    try:
+                        run_with_streamer_context(streamer_id, close)
+                    except Exception as exc:
+                        logger.warning("关闭主播检测客户端失败 (%s)", type(exc).__name__)
+        finally:
+            if self._push_dispatcher is not None:
+                self._push_dispatcher.close()
 
     def _start_stop_listener(self) -> None:
         stdin = getattr(sys, "stdin", None)
