@@ -1284,3 +1284,32 @@ def test_edit_same_local_id_keeps_only_relevant_log_history(app, monkeypatch, ch
         assert app.entries[0]["url"] == first["url"]
         if change == "label":
             assert "新名称" in window.title()
+
+
+def test_restart_ignores_late_session_events_and_out_of_order_delivery_reports(app):
+    from douyin_monitor.gui_session import session_events
+
+    events = []
+    old = session_events(events.append, object())
+    app._session_token = object()
+    current = session_events(events.append, app._session_token)
+    app._set_running_ui(True)
+
+    def report(sequence, status, code=""):
+        return {"type": "notification", "delivery_report": {
+            "sequence": sequence, "summary": f"summary {sequence}", "results": [
+                {"channel_id": "a", "status": status, "error_code": code},
+            ],
+        }}
+
+    current(report(5, "cancelled", "queue_full"))
+    current(report(2, "accepted"))
+    old(report(12, "rejected"))
+    old({"type": "service_finished", "success": True})
+    old({"type": "log", "streamer_id": "studio", "message": "late session"})
+    for event in events:
+        app._handle_event(event)
+    assert app.monitoring_ui_active
+    assert app.push_test_result_var.get() == "summary 5"
+    assert "未提交" in app.push_tree.set("a", "result")
+    assert not app.streamer_logs.count("studio")

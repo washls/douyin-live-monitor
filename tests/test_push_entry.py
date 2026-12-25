@@ -150,3 +150,34 @@ def test_legacy_key_without_uid_kept_but_never_posted_and_summary_is_safe(
     text = capsys.readouterr().out
     assert "UID" in text and ("1/2" if mixed else "0/1") in text
     assert "opaque-example" not in text and "https://" not in text
+
+
+def test_late_delivery_only_completes_history_and_cannot_cross_service_restart():
+    from douyin_monitor.push_channels import ChannelResult, DeliveryReport
+
+    entries = [{"id": "a", "url": "https://www.douyin.com/user/a"}]
+    events = []
+    service = application.create_monitor_service(push_config(), entries, on_event=events.append)
+    other = application.create_monitor_service(push_config(), entries, on_event=events.append)
+
+    def report(seq, status):
+        return DeliveryReport(str(seq), (ChannelResult("one", "target", "webhook", status),),
+                              service._push_dispatcher.run_id, "a", seq, "live")
+
+    try:
+        latest, first = report(2, "accepted"), report(1, "unknown")
+        service.record_delivery("a", latest)
+        service.record_delivery("a", first)
+        other.record_delivery("a", latest)
+        assert service.snapshot()[0]["notification_status"] == latest.summary
+        assert service.delivery_history == (latest, first)
+        assert not other.delivery_history and not other.snapshot()[0]["notification_status"]
+        assert [e["delivery_report"]["event_id"] for e in events] == ["2"]
+        service.stop()
+        service.record_delivery("a", report(3, "rejected"))
+        assert len(service.delivery_history) == 3
+        assert service.snapshot()[0]["notification_status"] == latest.summary
+        assert [e["type"] for e in events] == ["notification", "stopped"]
+    finally:
+        service.close()
+        other.close()

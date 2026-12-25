@@ -6,6 +6,16 @@ import threading
 from typing import Callable
 
 from .monitor_service import MonitorService
+from .monitor_types import MonitorEvent
+
+
+def session_events(emit: Callable, token: object) -> Callable:
+    """Bind the originating session now, before callbacks can outlive it."""
+    def enqueue(event) -> None:
+        data = event.as_dict() if isinstance(event, MonitorEvent) else dict(event)
+        emit({**data, "_session_token": token})
+
+    return enqueue
 
 
 def service_thread(service: MonitorService, emit: Callable) -> threading.Thread:

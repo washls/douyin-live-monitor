@@ -8,19 +8,17 @@ import hmac
 import json
 import logging
 import re
-import threading
 import time
-from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
-from contextvars import copy_context
 from copy import deepcopy
-from dataclasses import dataclass, field
-from typing import Any, Callable, Mapping, Sequence
+from dataclasses import replace
+from typing import Any, Mapping
 from urllib.parse import urlencode, urlsplit, urlunsplit
-from uuid import uuid4
 
 import requests
 
 from .push_config import destination_query
+from .push_dispatcher import PushDispatcher as PushDispatcher, current_guard
+from .push_types import ChannelResult, DeliveryReport as DeliveryReport, PushMessage
 from .serverchan import parse_target
 
 logger = logging.getLogger(__name__)
@@ -99,70 +97,6 @@ def _short_title(title: str, limit: int) -> str:
     return title.encode("utf-8")[:limit - 3].decode("utf-8", errors="ignore") + "…"
 
 
-@dataclass(frozen=True)
-class PushMessage:
-    event_type: str
-    title: str
-    markdown: str = ""
-    text: str = ""
-    live_url: str = ""
-    streamer_id: str = ""
-    event_id: str = field(default_factory=lambda: uuid4().hex)
-    tags: str = ""
-    short: str = ""
-
-
-@dataclass(frozen=True)
-class ChannelResult:
-    channel_id: str
-    name: str
-    type: str
-    status: str
-    http_status: int | None = None
-    error_code: str = ""
-    elapsed_ms: int = 0
-
-
-@dataclass(frozen=True)
-class DeliveryReport:
-    event_id: str
-    results: tuple[ChannelResult, ...] = ()
-
-    def __post_init__(self):
-        object.__setattr__(self, "results", tuple(self.results))
-
-    @property
-    def accepted_count(self) -> int:
-        return sum(item.status == "accepted" for item in self.results)
-
-    @property
-    def unknown_count(self) -> int:
-        return sum(item.status == "unknown" for item in self.results)
-
-    @property
-    def delivery_unknown(self) -> bool:
-        return self.unknown_count > 0
-
-    @property
-    def all_accepted(self) -> bool:
-        return bool(self.results) and self.accepted_count == len(self.results)
-
-    @property
-    def summary(self) -> str:
-        if not self.results:
-            return "未选择推送渠道，本次不推送"
-        rejected = sum(item.status == "rejected" for item in self.results)
-        cancelled = sum(item.status == "cancelled" for item in self.results)
-        summary = (f"已受理 {self.accepted_count}/{len(self.results)}，"
-                   f"失败 {rejected}，结果未知 {self.unknown_count}，取消 {cancelled}")
-        issues = {item.error_code for item in self.results}
-        if "missing_uid" in issues:
-            summary += "。请补齐旧版 Server酱 UID"
-        if "duplicate_destination" in issues:
-            summary += "。已跳过重复推送地址，请修改渠道设置"
-        return summary
-
-
 class PushChannel:
     """A stateless transport: one invocation submits at most one POST."""
 
@@ -189,13 +123,26 @@ class PushChannel:
     def send(self, message: PushMessage) -> ChannelResult:
         if self.configuration_error:
             return self.result("rejected", error_code=self.configuration_error)
-        started = time.monotonic()
         status, error_code, http_status = "unknown", "transport_error", None
         response = None
         try:
-            url, payload, headers = self.prepare(message)
+            guard = current_guard.get()
+            for _ in range(3):
+                url, payload, headers = self.prepare(message)
+                if guard is None:
+                    break
+                checked, reason = guard()
+                if reason:
+                    return self.result("cancelled", error_code=reason)
+                if checked == message:
+                    break
+                # A link was revoked or a member left an aggregate during prepare.
+                message = checked
+            else:
+                return self.result("cancelled", error_code="check_failed")
         except Exception:
             return self.result("rejected", error_code="invalid_request")
+        started = time.perf_counter()
         try:
             response = requests.post(
                 url, json=payload,
@@ -233,15 +180,16 @@ class PushChannel:
         except Exception:
             error_code = "transport_error"
         finally:
+            finished = time.perf_counter()
             if response is not None:
                 try:
                     response.close()
                 except Exception as exc:
                     logger.warning("推送响应关闭异常 (%s)", type(exc).__name__)
-        elapsed = max(0, int((time.monotonic() - started) * 1000))
+        elapsed = max(0, int((finished - started) * 1000))
         result = self.result(status, http_status, error_code, elapsed)
         logger.info("推送渠道 %s: %s (%s)", self.type, status, error_code or "ok")
-        return result
+        return replace(result, started_at=started, finished_at=finished)
 
 
 def _code_ack(body: Mapping[str, Any], key: str, accepted: int) -> tuple[str, str]:
@@ -389,94 +337,3 @@ _CHANNEL_TYPES = {"serverchan": ServerChanChannel, "pushplus": PushPlusChannel,
 
 def create_push_channel(channel: Mapping[str, Any]) -> PushChannel:
     return _CHANNEL_TYPES[str(channel["type"])](channel)
-
-
-class PushDispatcher:
-    """Four global request slots, including work submitted to the executor."""
-
-    def __init__(self):
-        self._executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="push-channel")
-        self._slots = threading.BoundedSemaphore(4)
-        self._stopped = threading.Event()
-        self._state_lock = threading.Lock()
-        self._close_lock = threading.Lock()
-        self._closed = False
-
-    def _cancelled(self, cancelled: Callable[[], bool] | None) -> bool:
-        if self._stopped.is_set() or cancelled is None:
-            return self._stopped.is_set()
-        try:
-            return bool(cancelled())
-        except Exception as exc:
-            logger.warning("推送取消检查异常 (%s)", type(exc).__name__)
-            return True
-
-    def _deliver(self, channel: PushChannel, message: PushMessage,
-                 cancelled: Callable[[], bool] | None) -> ChannelResult:
-        if self._cancelled(cancelled):
-            return channel.result("cancelled", error_code="stopped")
-        try:
-            return channel.send(message)
-        except Exception:
-            return channel.result("unknown", error_code="adapter_error")
-
-    def send(self, message: PushMessage, channels: Sequence[PushChannel], *,
-             cancelled: Callable[[], bool] | None = None) -> DeliveryReport:
-        pending: list[tuple[PushChannel, Future | None]] = []
-        for channel in channels:
-            acquired = False
-            while not self._cancelled(cancelled):
-                acquired = self._slots.acquire(timeout=0.05)
-                if acquired:
-                    break
-            if not acquired:
-                pending.append((channel, None))
-                continue
-            if self._cancelled(cancelled):
-                self._slots.release()
-                pending.append((channel, None))
-                continue
-            with self._state_lock:
-                if self._stopped.is_set():
-                    self._slots.release()
-                    pending.append((channel, None))
-                    continue
-                try:
-                    future = self._executor.submit(copy_context().run, self._deliver, channel, message, cancelled)
-                except RuntimeError:
-                    self._slots.release()
-                    pending.append((channel, None))
-                    continue
-                future.add_done_callback(lambda _future: self._slots.release())
-                pending.append((channel, future))
-        results = []
-        for channel, future in pending:
-            if future is None:
-                result = channel.result("cancelled", error_code="stopped")
-            else:
-                try:
-                    result = future.result()
-                except CancelledError:
-                    result = channel.result("cancelled", error_code="stopped")
-                except Exception:
-                    result = channel.result("unknown", error_code="adapter_error")
-            results.append(result)
-        return DeliveryReport(message.event_id, tuple(results))
-
-    def stop(self) -> None:
-        with self._state_lock:
-            self._stopped.set()
-
-    def close(self) -> None:
-        with self._close_lock:
-            if self._closed:
-                return
-            self._closed = True
-            self.stop()
-            self._executor.shutdown(wait=True, cancel_futures=True)
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *_args):
-        self.close()

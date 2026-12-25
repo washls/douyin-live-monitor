@@ -1,5 +1,6 @@
 """Notification formatting and clients for ServerChan Max, SC3 and other channels."""
 
+from dataclasses import replace
 import logging
 import re
 import time
@@ -415,6 +416,32 @@ class ServerChanNotifier(NotificationFormatter):
         return result.status == "accepted"
 
 
+class MessageBuilder(NotificationFormatter):
+    """Use the same templates for queued messages and synchronous clients."""
+
+    def send(self, title: str, desp: str = "", tags: Optional[str] = None,
+             short: Optional[str] = None, *, event_type: str = "generic",
+             live_url: str = "") -> PushMessage:
+        return PushMessage(
+            event_type=event_type, title=title, markdown=desp,
+            text=markdown_to_text(desp), live_url=live_url, tags=tags or "", short=short or "",
+        )
+
+
+messages = MessageBuilder()
+
+
+def fallback_to_profile(message: PushMessage, profile: str) -> PushMessage:
+    """Downgrade an already composed notification without changing event identity or time."""
+    if not message.live_url or message.live_url == profile:
+        return message
+    link = f"[主播主页]({profile})" if profile else ""
+    markdown = message.markdown
+    for label in ("点击观看", "主播直播间", "进入直播间"):
+        markdown = markdown.replace(f"[{label}]({message.live_url})", link)
+    return replace(message, live_url=profile, markdown=markdown, text=markdown_to_text(markdown))
+
+
 class MultiChannelNotifier(NotificationFormatter):
     """Reuse notification formatting while broadcasting to selected targets."""
 
@@ -447,11 +474,11 @@ class MultiChannelNotifier(NotificationFormatter):
     def send(self, title: str, desp: str = "", tags: Optional[str] = None,
              short: Optional[str] = None, *, event_type: str = "generic",
              live_url: str = "") -> bool:
-        message = PushMessage(
-            event_type=event_type, title=title, markdown=desp,
-            text=markdown_to_text(desp), live_url=live_url,
-            streamer_id=self.streamer_id, tags=tags or "", short=short or "",
-        )
+        message = messages.send(title, desp, tags, short, event_type=event_type, live_url=live_url)
+        return self._send_report(message).accepted_count > 0
+
+    def _send_report(self, message: PushMessage) -> DeliveryReport:
+        message = replace(message, streamer_id=self.streamer_id)
         report = self.dispatcher.send(message, self.channels, cancelled=self.cancelled)
         self.last_report = report
         if self.on_report is not None:
@@ -460,15 +487,15 @@ class MultiChannelNotifier(NotificationFormatter):
             except Exception as exc:
                 logger.warning("推送结果回调异常 (%s)", type(exc).__name__)
         logger.info("推送结果: %s", report.summary)
-        return report.accepted_count > 0
+        return report
 
     def verify_connection(self) -> bool:
-        self.send(
+        message = messages.send(
             title="🧪 直播监听器 - 连接测试",
             desp=f"推送渠道连接测试。\n\n测试时间: {time.strftime('%Y-%m-%d %H:%M:%S')}",
             tags="系统测试", event_type="test",
         )
-        return self.last_report.all_accepted
+        return self._send_report(message).all_accepted
 
     def close(self) -> None:
         if self.owns_dispatcher:

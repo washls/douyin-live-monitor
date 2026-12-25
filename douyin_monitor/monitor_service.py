@@ -6,6 +6,8 @@ import logging
 import sys
 import threading
 import time
+from collections import deque
+from dataclasses import replace
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, List, Mapping, Optional
@@ -19,7 +21,8 @@ from .monitor_types import (
 from .streamer_logging import run_with_streamer_context, streamer_log_context
 from .monitor_errors import ProfileLinkError, failure_reason, retry_delay, transient_network_error
 from .platform_clients import MIN_CHECK_INTERVALS, platform_name, public_watch_url
-from .notifier import MultiChannelNotifier
+from .notifier import MultiChannelNotifier, messages
+from .push_types import DeliveryReport, PushMessage
 from .runtime import safe_print
 
 
@@ -72,6 +75,9 @@ class MonitorService:
         self.on_event = on_event
         self._service_notifier = service_notifier
         self._push_dispatcher = push_dispatcher
+        self._async_notifications = push_dispatcher is not None and isinstance(service_notifier, MultiChannelNotifier)
+        self._delivery_history: deque[DeliveryReport] = deque(maxlen=256)
+        self._latest_sequence: dict[str, int] = {}
         if not isinstance(enable_console_stop, bool):
             raise ValueError("enable_console_stop 必须是布尔值")
         self.enable_console_stop = enable_console_stop
@@ -223,6 +229,24 @@ class MonitorService:
             for future in finished:
                 yield active.pop(future), future
 
+    def _create_worker(self, entry: Mapping[str, Any]):
+        worker = self.worker_factory(entry)
+        if self._async_notifications and callable(getattr(type(worker), "bind_notifications", None)):
+            streamer_id = str(entry["id"])
+            worker.bind_notifications(
+                lambda message, **options: self.submit_notification(streamer_id, message, **options),
+                update_link=lambda url: self._replace_watch_url(streamer_id, url),
+            )
+        return worker
+
+    def _replace_watch_url(self, streamer_id: str, url: str) -> None:
+        with self._lock:
+            runtime = self._runtime[streamer_id]
+            if self._stop_event.is_set() or runtime["stopped_by_user"]:
+                return
+            runtime["live_url"] = url
+        self._emit("status", streamer_id, result={"discard_web_rid": True, "live_url": url})
+
     def prepare_all(self) -> List[str]:
         """Create and resolve workers, then drop duplicate resolved users."""
         with self._lock:
@@ -234,7 +258,7 @@ class MonitorService:
             streamer_id = str(entry["id"])
             try:
                 candidates[streamer_id] = run_with_streamer_context(
-                    streamer_id, self.worker_factory, entry
+                    streamer_id, self._create_worker, entry
                 )
             except Exception as exc:
                 self._mark_prepare_error(streamer_id, exc)
@@ -336,7 +360,7 @@ class MonitorService:
 
     def _prepare_worker(self, entry: Mapping[str, Any]) -> tuple[Any, WorkerPreparation]:
         streamer_id = str(entry["id"])
-        worker = self.worker_factory(entry)
+        worker = self._create_worker(entry)
         with self._lock:
             self._preparing[streamer_id] = worker
             cancelled = self._stop_event.is_set() or self._runtime[streamer_id]["stopped_by_user"]
@@ -433,7 +457,7 @@ class MonitorService:
         if kind != "recovery":
             self._pending_alerts.pop((streamer_id, "recovery"), None)
         self._pending_alerts.pop(key, None)
-        self._pending_alerts[key] = {
+        event = {
             "kind": kind,
             "nickname": runtime["nickname"] or runtime["label"] or "未命名主播",
             "reason": fault["reason"],
@@ -442,13 +466,86 @@ class MonitorService:
             "live_url": public_watch_url(runtime["live_url"] or runtime["url"], runtime["platform"]),
         }
 
+        if (runtime["platform"] == "douyin" and not runtime["live_url"]
+                and event["live_url"].startswith("https://live.douyin.com/")):
+            event["live_url"] = ""
+        if self._async_notifications:
+            message = self._format_alert(messages, event)
+            worker = self._workers.get(streamer_id)
+            guard = getattr(worker, "watch_guard", None)
+            self.submit_notification(streamer_id, message, refresh=guard(message) if guard else None)
+        else:
+            self._pending_alerts[key] = event
+
+    @staticmethod
+    def _format_alert(notifier: Any, event: Mapping[str, Any]):
+        if event["kind"] == "recovery":
+            return notifier.send_monitor_recovery(
+                event["nickname"], event["duration"],
+                platform=event["platform"], live_url=event["live_url"],
+            )
+        return notifier.send_monitor_alert(
+            event["nickname"], event["reason"], event["duration"], event["kind"] != "suspended",
+            platform=event["platform"], live_url=event["live_url"],
+        )
+
     def _discard_alerts(self, streamer_id: str) -> None:
         for key in list(self._pending_alerts):
             if key[0] == streamer_id:
                 self._pending_alerts.pop(key, None)
 
-    def record_delivery(self, streamer_id: str, report: Any) -> None:
-        """Publish a credential-free immutable delivery result to frontends."""
+    @property
+    def delivery_history(self) -> tuple[DeliveryReport, ...]:
+        with self._lock:
+            return tuple(self._delivery_history)
+
+    def submit_notification(
+        self, streamer_id: str, message: PushMessage, *, confirmed_at: float = 0.0,
+        expired: Optional[Callable] = None, refresh: Optional[Callable] = None,
+    ) -> Future:
+        """Register an event without waiting for channel I/O."""
+        message = replace(message, streamer_id=streamer_id, confirmed_at=confirmed_at or time.perf_counter())
+        with streamer_log_context(streamer_id):
+            future = self._push_dispatcher.submit(
+                message, self._service_notifier.channels,
+                cancelled=lambda: self.is_cancelled(streamer_id), expired=expired, refresh=refresh,
+            )
+        with self._lock:
+            runtime = self._runtime.get(streamer_id)
+            if (not self._stop_event.is_set() and not (runtime and runtime["stopped_by_user"])
+                    and future.sequence > self._latest_sequence.get(streamer_id, 0)):
+                self._latest_sequence[streamer_id] = future.sequence
+                if runtime:
+                    runtime["notification_status"] = "等待推送结果"
+        # A very fast or fully rejected broadcast can already be complete.
+        # Register only after setting the pending marker and releasing the lock.
+        future.add_done_callback(lambda done: self.record_delivery(streamer_id, done.result()))
+        return future
+
+    def wait_for_deliveries(self, timeout: Optional[float] = None) -> bool:
+        return not self._async_notifications or self._push_dispatcher.wait_idle(timeout)
+
+    def _drain_notifications(self) -> None:
+        while not self._process_exit_request() and not self.wait_for_deliveries(timeout=0.2):
+            pass
+
+    def record_delivery(self, streamer_id: str, report: DeliveryReport) -> None:
+        """Keep immutable reports, without allowing a stale callback to restore old UI state."""
+        with self._lock:
+            if report.run_id and (report.run_id != getattr(self._push_dispatcher, "run_id", "")
+                                  or report.streamer_id != streamer_id):
+                return
+            self._delivery_history.append(report)
+            runtime = self._runtime.get(streamer_id)
+            current = (not self._stop_event.is_set() and not (runtime and runtime["stopped_by_user"])
+                       and report.sequence >= self._latest_sequence.get(streamer_id, 0))
+            if current:
+                self._latest_sequence[streamer_id] = report.sequence
+                if runtime:
+                    runtime["notification_status"] = report.summary
+        if not current:
+            logger.info("已结束或较早的推送 #%d: %s", report.sequence, report.summary)
+            return
         results = [
             {
                 "channel_id": item.channel_id, "name": item.name, "type": item.type,
@@ -458,14 +555,15 @@ class MonitorService:
             }
             for item in report.results
         ]
-        with self._lock:
-            if streamer_id in self._runtime:
-                self._runtime[streamer_id]["notification_status"] = report.summary
-        logger.info("推送结果: %s", report.summary)
-        self._emit(
-            "notification", streamer_id,
-            delivery_report={"event_id": report.event_id, "summary": report.summary, "results": results},
-        )
+        with streamer_log_context(streamer_id):
+            logger.info("推送结果: %s", report.summary)
+            self._emit(
+                "notification", streamer_id,
+                delivery_report={
+                    "event_id": report.event_id, "summary": report.summary, "results": results,
+                    "run_id": report.run_id, "sequence": report.sequence, "event_type": report.event_type,
+                },
+            )
 
     def _send_alert(self, notifier: Any, event: Mapping[str, Any], streamer_id: str) -> tuple[bool, bool]:
         if isinstance(notifier, MultiChannelNotifier):
@@ -481,16 +579,7 @@ class MonitorService:
                 # A queued alert must not pick up another session's room.
                 event = {**event, "live_url": public_watch_url(runtime["url"], "douyin")}
         with streamer_log_context(streamer_id):
-            if event["kind"] == "recovery":
-                success = notifier.send_monitor_recovery(
-                    event["nickname"], event["duration"],
-                    platform=event["platform"], live_url=event["live_url"],
-                )
-            else:
-                success = notifier.send_monitor_alert(
-                    event["nickname"], event["reason"], event["duration"], event["kind"] != "suspended",
-                    platform=event["platform"], live_url=event["live_url"],
-                )
+            success = self._format_alert(notifier, event)
         return success, bool(notifier.delivery_unknown)
 
     def _check_fault_notifications(self) -> None:
@@ -537,18 +626,21 @@ class MonitorService:
 
     def _check_startup_notification(self) -> None:
         if (not self.startup_notify or self._startup_sent or not self._workers
-                or self._stop_event.is_set() or self._notification_executor is None):
+                or self._stop_event.is_set() or (not self._async_notifications and self._notification_executor is None)):
             return
         with self._lock:
             active = {key for key, value in self._runtime.items() if not value["stopped_by_user"]}
             if not active.issubset(self._initial_attempts) or active.isdisjoint(self._workers):
                 return
-        self._notification_executor.submit(self._send_startup_notification)
+        if self._async_notifications:
+            self._send_startup_notification()
+        else:
+            self._notification_executor.submit(self._send_startup_notification)
         self._startup_sent = True
 
-    def _send_startup_notification(self) -> None:
+    def _startup_fields(self, started_at: str) -> dict:
         if not self.startup_notify or not self._workers or self._stop_event.is_set():
-            return
+            return {}
         names = []
         with self._lock:
             for streamer_id in self._workers:
@@ -558,17 +650,39 @@ class MonitorService:
                 name = runtime["nickname"] or runtime["label"] or "未命名主播"
                 names.append(f"[{platform_name(runtime['platform'])}] {name}")
         if not names:
-            return
-        self._get_service_notifier().send(
+            return {}
+        return dict(
             title="[START] 直播监听器已启动",
             desp=(
                 f"**监控主播数**: {len(names)}\n"
                 f"**主播**: {', '.join(names)}\n"
                 f"**检测间隔**: {self.check_interval}s\n"
-                f"**启动时间**: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
+                f"**启动时间**: {started_at}"
             ),
-            **({"event_type": "startup"} if isinstance(self._get_service_notifier(), MultiChannelNotifier) else {}),
         )
+
+    def _send_startup_notification(self) -> None:
+        started_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        fields = self._startup_fields(started_at)
+        if not fields:
+            return
+        if self._async_notifications:
+            def refresh():
+                current = self._startup_fields(started_at)
+                return messages.send(event_type="startup", **current) if current else None
+
+            def expired():
+                with self._lock:
+                    return not self.startup_notify or all(self._runtime[key]["stopped_by_user"]
+                                                         for key in self._workers)
+
+            self.submit_notification("", messages.send(event_type="startup", **fields),
+                                     expired=expired, refresh=refresh)
+            return
+        notifier = self._get_service_notifier()
+        if isinstance(notifier, MultiChannelNotifier):
+            fields["event_type"] = "startup"
+        notifier.send(**fields)
 
     def _get_service_notifier(self) -> Any:
         """Return a notifier reserved for service-level notifications."""
@@ -603,6 +717,19 @@ class MonitorService:
             if (key in self._workers and row["status"] == "live" and row["platform"] == "douyin"
                 and not row["stopped_by_user"] and not row["suspended"])
         ]
+
+    def _daily_expired(self, slot: tuple[str, int]) -> bool:
+        with self._lock:
+            return self._daily_slot() != slot or self._daily_reminder_date != slot[0] or not self._daily_streamers()
+
+    def _daily_message(self, slot: tuple[str, int]) -> PushMessage | None:
+        with self._lock:
+            if self._daily_slot() != slot or self._daily_reminder_date != slot[0]:
+                return None
+            streamers = self._daily_streamers()
+        if not streamers:
+            return None
+        return messages.send_daily_intimacy_reminder_for_streamers(streamers=streamers, minute=slot[1])
 
     def _send_daily_intimacy_reminder(
         self, notifier: Any, today: str, minute: int,
@@ -662,6 +789,15 @@ class MonitorService:
                 self._daily_reminder_minutes_sent.clear()
             if minute in self._daily_reminder_minutes_sent or not self._daily_streamers():
                 return
+        if self._async_notifications:
+            message = self._daily_message(slot)
+            if message is not None:
+                self._daily_reminder_minutes_sent.add(minute)
+                self.submit_notification(
+                    "", message, expired=lambda: self._daily_expired(slot),
+                    refresh=lambda: self._daily_message(slot),
+                )
+            return
         notifier = self._get_service_notifier()
         if self.running and self._notification_executor is not None:
             self._daily_queued_slot = slot
@@ -707,6 +843,9 @@ class MonitorService:
 
     def _deliver_once_alerts(self) -> None:
         """Finish this single round's alerts without scheduling retries."""
+        if self._async_notifications:
+            self._drain_notifications()
+            return
         if not self._pending_alerts:
             return
         with ThreadPoolExecutor(max_workers=1) as executor:
@@ -722,12 +861,14 @@ class MonitorService:
         self.running = True
         if self._stop_event.is_set():
             self.running = False
+            self.close()
             return True
         self._wake_event.clear()
         if self.enable_console_stop:
             self._start_stop_listener()
         if not self.streamers:
             self.running = False
+            self.close()
             return False
 
         failed_all = False
@@ -743,10 +884,10 @@ class MonitorService:
                 max_workers=min(self.max_concurrent_checks, len(worker_ids)),
                 thread_name_prefix="monitor-check",
             )
-            self._notification_executor = ThreadPoolExecutor(
-                max_workers=1,
-                thread_name_prefix="monitor-notify",
-            )
+            if not self._async_notifications:
+                self._notification_executor = ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix="monitor-notify",
+                )
             if not self.quiet:
                 safe_print(
                     f"监控已启动，共 {len(worker_ids)} 个主播；"
@@ -774,6 +915,7 @@ class MonitorService:
                     else:
                         logger.error("所有主播任务都已暂停，监控结束")
                         failed_all = True
+                        self._drain_notifications()
                     break
                 timeout = self._seconds_until_next_due()
                 self._wake_event.wait(min(timeout, 0.2) if self.enable_console_stop else timeout)
@@ -1089,8 +1231,12 @@ class MonitorService:
             runtime["stopped_by_user"] = True
             runtime["suspended"] = True
             runtime["status"] = "stopped"
+            if runtime["notification_status"] == "等待推送结果":
+                runtime["notification_status"] = "监控已停止，未发送的目标已取消"
             runtime["last_error"] = ""
             runtime["next_retry"] = ""
+        if self._async_notifications:
+            self._push_dispatcher.cancel_streamer(streamer_id)
         stop_and_wait = getattr(worker, "stop_and_wait", None)
         if callable(stop_and_wait):
             run_with_streamer_context(streamer_id, stop_and_wait)

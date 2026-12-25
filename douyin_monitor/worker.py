@@ -3,18 +3,21 @@
 from __future__ import annotations
 
 from datetime import datetime
+from time import perf_counter
 import logging
 import threading
 from typing import Any, Callable, Dict, Optional
 
 from .douyin_client import DouyinAccess, DouyinClient
+from .douyin_evidence import profile_identity
 from .room_cache import RoomCache
 from .monitor_errors import ProfileLinkError
 from .monitor_service import LiveStatusUnknownError, MonitorCheckCancelled, MonitorService
 from .monitor_state import MonitorState
 from .monitor_types import StreamerStatus, WorkerPreparation
-from .notifier import MultiChannelNotifier, ServerChanNotifier, create_notifier
-from .platform_clients import create_platform_client, infer_platform
+from .notifier import MultiChannelNotifier, ServerChanNotifier, create_notifier, fallback_to_profile, messages
+from .platform_clients import DouyinAdapter, create_platform_client, infer_platform
+from .push_types import PushMessage
 from .runtime import safe_print as _safe_print
 from .streamer_config import validate_streamer_url
 
@@ -62,6 +65,9 @@ class DouyinLiveMonitor:
 
         self.state = MonitorState(clock=clock)
         self._pending_offline = False
+        self._submit_event = None
+        self._update_link = None
+        self._watch_revision = 0
         self.state.repeat_notify_interval = config.get(
             "repeat_notify_interval", 600
         )
@@ -83,6 +89,8 @@ class DouyinLiveMonitor:
             if client is None:
                 self.client.close()
             raise
+        if isinstance(self.client, (DouyinAdapter, DouyinClient)):
+            self.client.on_room_revoked = self._on_room_revoked
         if isinstance(self.notifier, MultiChannelNotifier):
             previous_cancelled = self.notifier.cancelled
             self.notifier.cancelled = lambda: self._stop_event.is_set() or (
@@ -136,6 +144,47 @@ class DouyinLiveMonitor:
         if not getattr(self, "quiet", False):
             _safe_print(line)
 
+    def bind_notifications(self, submit: Callable, update_link: Optional[Callable] = None) -> None:
+        """A service can take ownership of submission and eventual reporting."""
+        self._submit_event = submit
+        self._update_link = update_link
+
+    def _on_room_revoked(self, sec_uid: str) -> None:
+        if sec_uid == profile_identity(self.target_url):
+            self._replace_watch_url(f"https://www.douyin.com/user/{sec_uid}")
+
+    def _replace_watch_url(self, replacement: str) -> None:
+        if self.state.stream_live_url == replacement:
+            return
+        self._watch_revision = getattr(self, "_watch_revision", 0) + 1
+        self.state.stream_live_url = replacement
+        if getattr(self, "_update_link", None) is not None:
+            self._update_link(replacement)
+
+    def watch_guard(self, message: PushMessage):
+        """Recheck a queued direct link even if it was revoked and later reused."""
+        if self.platform != "douyin" or not message.live_url.startswith("https://live.douyin.com/"):
+            return None
+        revision = self._watch_revision
+        identity = profile_identity(self.target_url)
+        profile = f"https://www.douyin.com/user/{identity}" if identity else ""
+
+        def refresh():
+            if self._watch_revision != revision or self.state.stream_live_url != message.live_url:
+                return fallback_to_profile(message, profile)
+            return message
+
+        return refresh
+
+    def _notify(self, method: str, **fields):
+        submit = getattr(self, "_submit_event", None)
+        if submit is None:
+            return getattr(self.notifier, method)(**fields)
+        confirmed_at = perf_counter()
+        message = getattr(messages, method)(**fields)
+        submit(message, confirmed_at=confirmed_at, refresh=self.watch_guard(message))
+        return None
+
     def _handle_live_detected(self, info: Dict[str, Any]) -> None:
         """Handle when streamer goes live (first detection)."""
         if not self.state.should_notify_first_live():
@@ -145,13 +194,7 @@ class DouyinLiveMonitor:
         room_id = info.get("room_id", "")
         title = info.get("title", "")
 
-        line = f"🔴 {nickname} 开播! 房间 {room_id}"
-        if title:
-            line += f"  {title[:30]}"
-        self._print_status(line)
-        logger.info(f"[LIVE] 检测到开播! 博主: {nickname}, 房间: {room_id}")
-
-        success = self.notifier.send_live_notification(
+        success = self._notify("send_live_notification",
             nickname=nickname,
             room_id=room_id,
             title=title,
@@ -159,7 +202,14 @@ class DouyinLiveMonitor:
             live_url=info.get("live_url", ""),
         )
         self.state.mark_first_notification_sent()
+        line = f"🔴 {nickname} 开播! 房间 {room_id}"
+        if title:
+            line += f"  {title[:30]}"
+        self._print_status(line)
+        logger.info(f"[LIVE] 检测到开播! 博主: {nickname}, 房间: {room_id}")
 
+        if getattr(self, "_submit_event", None) is not None:
+            return
         if isinstance(self.notifier, MultiChannelNotifier):
             logger.info("开播推送: %s", self.notifier.last_report.summary)
         elif success:
@@ -182,7 +232,7 @@ class DouyinLiveMonitor:
 
         duration_str = self.state._format_duration()
 
-        success = self.notifier.send_repeat_live_notification(
+        success = self._notify("send_repeat_live_notification",
             nickname=nickname,
             room_id=room_id,
             title=title,
@@ -193,6 +243,8 @@ class DouyinLiveMonitor:
             live_url=info.get("live_url", ""),
         )
 
+        if getattr(self, "_submit_event", None) is not None:
+            return
         if isinstance(self.notifier, MultiChannelNotifier):
             logger.info("持续直播推送: %s", self.notifier.last_report.summary)
         elif success:
@@ -268,7 +320,7 @@ class DouyinLiveMonitor:
         self._print_status(f"⚫ {nickname} 已下播 (时长 {duration})")
         logger.info(f"[OFFLINE] 直播结束: {nickname}")
 
-        self.notifier.send_stream_end_notification(
+        self._notify("send_stream_end_notification",
             nickname=nickname, duration=duration,
             platform=getattr(self, "platform", "douyin"),
             live_url=self.state.stream_live_url,
@@ -300,7 +352,7 @@ class DouyinLiveMonitor:
         self._raise_if_stopped()
         if result.get("discard_web_rid"):
             # Revoke the link even when the status must wait for another poll.
-            self.state.stream_live_url = str(result.get("live_url") or "")
+            self._replace_watch_url(str(result.get("live_url") or ""))
         if result.get("indeterminate") or not isinstance(result.get("is_live"), bool):
             reason = result.get("error") or "所有检测方法均无法确认状态"
             error = LiveStatusUnknownError(f"直播状态暂时无法确认: {reason}")
@@ -317,7 +369,10 @@ class DouyinLiveMonitor:
             self._pending_offline = True
             logger.info("检测到疑似下播，下一轮复核")
             return {**result, "pending_offline": True, "status": "confirming", "is_live": None}
+        previous_url = self.state.stream_live_url
         transition = self.state.transition(is_live, result)
+        if transition == "went_live" or previous_url != self.state.stream_live_url:
+            self._watch_revision = getattr(self, "_watch_revision", 0) + 1
         self._raise_if_stopped()
 
         # Handle transitions
@@ -353,6 +408,7 @@ class DouyinLiveMonitor:
                 "enable_daily_intimacy_reminder", True
             ),
             service_notifier=self.notifier.clone(),
+            push_dispatcher=self.notifier.dispatcher if isinstance(self.notifier, MultiChannelNotifier) else None,
             enable_console_stop=True, quiet=getattr(self, "quiet", False),
         )
         self.daily_reminder_managed_externally = True

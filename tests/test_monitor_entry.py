@@ -259,3 +259,46 @@ def test_unwritable_configuration_reports_failure_and_releases_instance(monkeypa
     assert result.value.code == 2
     guard.close.assert_called_once()
     factory.assert_not_called()
+
+
+@pytest.mark.parametrize("prepare_error", [False, True])
+def test_once_waits_for_generated_posts_and_keeps_detection_exit_status(monkeypatch, prepare_error):
+    import threading
+    from datetime import datetime
+    from douyin_monitor.monitor_errors import ProfileLinkError
+    from douyin_monitor.platform_clients import DouyinAdapter
+    from test_push_dispatcher import config
+
+    loaded = prepare_cli(monkeypatch, ["--once", "--quiet"])
+    loaded.pop("push_url", None)
+    loaded.update(channels=[config("single")], enable_daily_intimacy_reminder=True)
+    guard = Mock()
+    monkeypatch.setattr(windows_integration.WindowsInstanceGuard, "acquire_monitor", lambda: guard)
+    clock = Mock()
+    clock.now.return_value = datetime(2026, 12, 1, 23, 57)
+    monkeypatch.setattr("douyin_monitor.monitor_service.datetime", clock)
+    if prepare_error:
+        monkeypatch.setattr(DouyinAdapter, "resolve", Mock(side_effect=ProfileLinkError("bad target")))
+    else:
+        monkeypatch.setattr(DouyinAdapter, "resolve", lambda self, url: {"target_id": "one", "url": url})
+    monkeypatch.setattr(DouyinAdapter, "check", lambda self, url: {"is_live": True, "live_url": url})
+    posts, completed = [], []
+
+    def post(url, **kwargs):
+        kind = kwargs["json"]["event_type"]
+        posts.append(kind)
+        completed.append((not guard.close.called, threading.current_thread().name))
+        return Mock(status_code=503)
+
+    monkeypatch.setattr("requests.post", post)
+    if prepare_error:
+        with pytest.raises(SystemExit) as error:
+            monitor.main()
+        assert error.value.code == 1
+        assert posts == ["monitor_alert"]
+    else:
+        monitor.main()
+        assert sorted(posts) == ["daily_intimacy", "live"]
+    assert len(completed) == len(posts)
+    assert all(held and thread.startswith("push-channel") for held, thread in completed)
+    guard.close.assert_called_once_with()

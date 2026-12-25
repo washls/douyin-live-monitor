@@ -275,6 +275,8 @@ class MonitorGui:
             self.config_path, self.config, {}
         )
         self.service: Optional[MonitorService] = None
+        self._session_token = object()
+        self._last_report_sequence = 0
         self.service_thread: Optional[threading.Thread] = None
         self.event_queue: queue.Queue[Dict[str, Any]] = queue.Queue()
         self.pending_close = False
@@ -1586,7 +1588,8 @@ class MonitorGui:
             return
         self.stop_selected_button.configure(state=tk.DISABLED)
 
-        gui_session.stop_selected(self.service, streamer_id, self.event_queue.put)
+        emit = gui_session.session_events(self.event_queue.put, self._session_token)
+        gui_session.stop_selected(self.service, streamer_id, emit)
 
     def _show_streamer_log(self, streamer_id: str) -> None:
         existing = self.streamer_log_windows.get(streamer_id)
@@ -1699,7 +1702,7 @@ class MonitorGui:
     def _attach_streamer_log_handler(self) -> None:
         self._detach_streamer_log_handler()
         self.streamer_log_handler = StreamerLogHandler(
-            self._enqueue_streamer_log_event
+            gui_session.session_events(self._enqueue_streamer_log_event, self._session_token)
         )
         logging.getLogger().addHandler(self.streamer_log_handler)
 
@@ -1918,19 +1921,25 @@ class MonitorGui:
             return False
         self.entries = list(self.config["streamers"])
         active_entries = enabled_streamers(self.entries)
+        token = object()
+        emit = gui_session.session_events(self.event_queue.put, token)
         try:
             self.service = create_monitor_service(
                 self.config,
                 active_entries,
                 config_path=self.config_path,
                 debug=self.debug,
-                on_event=self.event_queue.put,
+                on_event=emit,
             )
         except (OSError, RuntimeError, TypeError, ValueError) as exc:
             if silent:
                 self._restore_window()
             messagebox.showerror("无法开始监控", f"设置已保存，但监控服务初始化失败。{exc}", parent=self.root)
             return False
+        self._session_token = token
+        self._last_report_sequence = 0
+        self.push_results.clear()
+        self._refresh_push_channels()
         self._retired_log_ids.clear()
         self.streamer_logs.clear()
         self._refresh_activity()
@@ -1944,7 +1953,7 @@ class MonitorGui:
         self._refresh_streamer_views()
         self._set_global_status("starting", f"正在初始化 {len(active_entries)} 个主播")
 
-        self.service_thread = gui_session.service_thread(self.service, self.event_queue.put)
+        self.service_thread = gui_session.service_thread(self.service, emit)
         self.service_thread.start()
         return True
 
@@ -2068,7 +2077,11 @@ class MonitorGui:
             status = getattr(status, "value", status)
             if channel_id:
                 code = result.get("error_code") if isinstance(result, Mapping) else getattr(result, "error_code", "")
-                issues = {"missing_uid": "请补齐 UID", "duplicate_destination": "重复地址，未提交"}
+                issues = {
+                    "missing_uid": "请补齐 UID", "duplicate_destination": "重复地址，未提交",
+                    "queue_full": "队满，未提交", "expired": "过期，未提交",
+                    "stopped": "已取消", "check_failed": "复核失败，未提交",
+                }
                 text = issues.get(code, labels.get(str(status), "发送失败"))
                 self.push_results[str(channel_id)] = text
                 if self.push_tree.exists(str(channel_id)):
@@ -2129,6 +2142,8 @@ class MonitorGui:
         self.root.after(delay, self._drain_events)
 
     def _handle_event(self, event: Mapping[str, Any]) -> None:
+        if event.get("_session_token") is not None and event.get("_session_token") is not self._session_token:
+            return
         event_type = event.get("type")
         if event_type == "tray_ready":
             if self.tray_disabled_for_session:
@@ -2182,7 +2197,11 @@ class MonitorGui:
             if not self.monitoring_ui_active or self.stopping:
                 return
             if event_type == "notification" and event.get("delivery_report"):
-                self._display_push_report(event["delivery_report"])
+                report = event["delivery_report"]
+                sequence = report.get("sequence", 0)
+                if sequence >= self._last_report_sequence:
+                    self._last_report_sequence = sequence
+                    self._display_push_report(report)
             if self.service is not None:
                 self.runtime_by_id = {
                     item["id"]: item for item in self.service.snapshot()

@@ -639,3 +639,13 @@ def test_huya_invalid_shape_is_retryable_for_resolve_and_check(monkeypatch, fiel
         assert adapter.check(url)["status"] == "live"
     finally:
         adapter.close()
+
+
+@pytest.mark.parametrize("bad", [{}, {"is_live": None}, {"is_live": "false"}, {"is_live": 1},
+                                 {"is_live": True, "determined": False}])
+def test_unclear_douyin_result_never_becomes_a_live_or_offline_event(monkeypatch, bad):
+    monkeypatch.setattr(clients, "DouyinClient", FakeDouyinIdentity)
+    adapter = clients.create_platform_client("douyin")
+    adapter.client.results = [bad]
+    result = adapter.check("https://www.douyin.com/user/alice")
+    assert result["status"] == "unknown" and result["indeterminate"]

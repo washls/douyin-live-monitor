@@ -1159,3 +1159,23 @@ def test_user_and_room_placeholder_ids_cannot_mask_valid_session_fields(monkeypa
         assert client.check_live_by_room_page("101", "alice")["room_id"] == "202"
     finally:
         client.close()
+
+
+def test_one_conflicting_copy_in_duplicate_room_state_revokes_cached_link(monkeypatch):
+    client = DouyinClient()
+    direct = "https://live.douyin.com/101"
+    good = live_room_page("101", "alice", room={"status": 2, "title": "first"})
+    wrong = live_room_page("101", "bob", room={"status": 2, "title": "wrong"})
+    monkeypatch.setattr(client, "_get_live_room_page", Mock(side_effect=[good, good + wrong]))
+    monkeypatch.setattr(client, "_ensure_cookies", Mock())
+    monkeypatch.setattr(client, "check_live_by_api", Mock(return_value={
+        "method": "api", "determined": True, "is_live": True, "nickname": "A", "web_rid": "101",
+    }))
+    try:
+        prepared = client.resolve_live_room_url(direct)
+        result = client.check_live(target_url=prepared["url"])
+        assert result["is_live"] and result["method"] == "api"
+        assert result.get("discard_web_rid") and not result.get("verified_web_rid")
+        assert not result.get("title") and not client.room_cache.lookup("alice")
+    finally:
+        client.close()

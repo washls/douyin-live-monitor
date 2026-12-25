@@ -222,3 +222,170 @@ def test_verify_requires_all_targets_and_keeps_callback_failure_out_of_delivery(
         notifier.on_report = Mock(side_effect=RuntimeError("private value"))
         assert notifier.verify_connection()
         assert notifier.last_report.all_accepted
+
+
+def blocked_slots(dispatcher):
+    started = [threading.Event() for _ in range(4)]
+    release = [threading.Event() for _ in range(4)]
+
+    def hold(channel, message):
+        index = int(channel.channel_id)
+        started[index].set()
+        assert release[index].wait(6)
+        return channel.result("accepted")
+
+    future = dispatcher.submit(PushMessage("repeat", "held", streamer_id="held"),
+                               [FakeChannel(str(i), hold) for i in range(4)])
+    for event in started:
+        assert event.wait(2)
+    return release, future
+
+
+def test_priority_inherits_blocking_end_without_overtaking_same_target():
+    order = []
+    final = threading.Event()
+
+    def record(channel, message):
+        order.append(message.title)
+        if message.title == "ordinary":
+            final.set()
+        return channel.result("accepted")
+
+    with PushDispatcher() as dispatcher:
+        release, held = blocked_slots(dispatcher)
+        channel = FakeChannel("phone", record)
+        try:
+            queued = [
+                dispatcher.submit(PushMessage(kind, title, streamer_id=owner), [channel])
+                for kind, title, owner in [("repeat", "ordinary", "a"), ("offline", "end", "b"),
+                                           ("live", "new", "b"), ("live", "other", "c")]
+            ]
+            assert not order and dispatcher.pending_count == 4
+            release[0].set()
+            assert final.wait(3)
+            assert order == ["other", "end", "new", "ordinary"]
+            assert all(job.result(timeout=2).all_accepted for job in queued)
+            assert not held.done() and dispatcher.peak_pending == 4
+        finally:
+            for event in release:
+                event.set()
+    assert held.result().all_accepted
+
+
+def test_each_channel_continues_independently_across_sessions():
+    started = threading.Event()
+    phone_live = threading.Event()
+    release = threading.Event()
+    seen = []
+
+    def record(channel, message):
+        seen.append((channel.channel_id, message.event_type))
+        if channel.channel_id == "group" and message.event_type == "end":
+            started.set()
+            assert release.wait(4)
+            return channel.result("unknown", error_code="timeout")
+        if channel.channel_id == "phone" and message.event_type == "live":
+            phone_live.set()
+        return channel.result("accepted")
+
+    channels = [FakeChannel(name, record) for name in ("phone", "group")]
+    with PushDispatcher() as dispatcher:
+        end = dispatcher.submit(PushMessage("end", "old", streamer_id="a"), channels)
+        try:
+            assert started.wait(2)
+            live = dispatcher.submit(PushMessage("live", "new", streamer_id="a"), channels)
+            assert phone_live.wait(2)
+            assert ("group", "live") not in seen
+        finally:
+            release.set()
+        assert end.result(timeout=2).unknown_count == 1
+        assert live.result(timeout=2).all_accepted
+        assert end.result().sequence < live.result().sequence
+        assert end.result().event_id != live.result().event_id
+    for channel in channels:
+        assert [kind for name, kind in seen if name == channel.channel_id] == ["end", "live"]
+
+
+def test_full_queue_purges_expired_then_reports_overflow_and_cancellation():
+    with PushDispatcher(max_pending=2) as dispatcher:
+        release, _held = blocked_slots(dispatcher)
+        expired = threading.Event()
+        channel = FakeChannel("phone")
+        try:
+            old = dispatcher.submit(PushMessage("daily", "old"), [channel], expired=expired.is_set)
+            first = dispatcher.submit(PushMessage("repeat", "first", streamer_id="a"), [channel])
+            expired.set()
+            other = dispatcher.submit(PushMessage("repeat", "second", streamer_id="b"), [channel])
+            assert old.result(timeout=1).results[0].error_code == "expired"
+            overflow = dispatcher.submit(PushMessage("live", "overflow"), [channel]).result(timeout=1)
+            assert "未提交" in overflow.summary and overflow.results[0].error_code == "queue_full"
+            assert dispatcher.pending_count == dispatcher.peak_pending == 2
+            dispatcher.cancel_streamer("a")
+            assert first.result(timeout=1).results[0].status == "cancelled"
+            assert not other.done()
+            dispatcher.stop()
+            assert other.result(timeout=1).results[0].status == "cancelled"
+            assert not channel.calls
+        finally:
+            for event in release:
+                event.set()
+    assert dispatcher.wait_idle(timeout=1)
+    assert not dispatcher.pending_count and dispatcher.active_count == 0
+    assert all(not thread.is_alive() for thread in dispatcher._executor._threads)
+
+
+@pytest.mark.parametrize("action", ["cancel", "expire", "refresh"])
+def test_guard_checks_again_after_preparation_before_post(monkeypatch, action):
+    from dataclasses import replace
+    from douyin_monitor.push_channels import WebhookChannel
+
+    prepared = threading.Event()
+    release = threading.Event()
+    original = PushMessage("live", "A", live_url="https://live.douyin.com/101", streamer_id="a")
+    profile = replace(original, live_url="https://www.douyin.com/user/a")
+    updated = threading.Event()
+    expired = threading.Event()
+    post = Mock(return_value=Mock(status_code=204))
+    monkeypatch.setattr("requests.post", post)
+
+    class PausedWebhook(WebhookChannel):
+        def prepare(self, message):
+            prepared.set()
+            assert release.wait(3)
+            return super().prepare(message)
+
+    with PushDispatcher() as dispatcher:
+        future = dispatcher.submit(original, [PausedWebhook(config())], expired=expired.is_set,
+                                   refresh=lambda: profile if updated.is_set() else original)
+        try:
+            assert prepared.wait(2)
+            if action == "cancel":
+                dispatcher.cancel_streamer("a")
+            elif action == "expire":
+                expired.set()
+            else:
+                updated.set()
+        finally:
+            release.set()
+        report = future.result(timeout=2)
+        assert report.event_id == original.event_id
+        if action == "refresh":
+            assert post.call_count == 1 and report.all_accepted
+            assert post.call_args.kwargs["json"]["live_url"] == profile.live_url
+        else:
+            post.assert_not_called()
+            assert report.results[0].status == "cancelled"
+            assert not report.results[0].started_at
+
+
+def test_verify_uses_its_own_report_when_callback_finishes_another_send():
+    with MultiChannelNotifier([config()]) as notifier:
+        def finish_another(_report):
+            notifier.on_report = None
+            notifier.channels = (FakeChannel("one", lambda channel, _message: channel.result("rejected")),)
+            assert not notifier.send("other")
+
+        notifier.on_report = finish_another
+        notifier.channels = (FakeChannel("one"),)
+        assert notifier.verify_connection()
+        assert not notifier.last_report.all_accepted

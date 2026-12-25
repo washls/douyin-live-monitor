@@ -8,7 +8,7 @@ import re
 import socket
 import time
 from datetime import datetime
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 from urllib.parse import urljoin, urlparse
 
 import requests
@@ -16,7 +16,7 @@ from requests.adapters import HTTPAdapter
 
 from .douyin_client import DouyinAccess, DouyinClient
 from .room_cache import RoomCache
-from .douyin_evidence import DOUYIN_HOSTS, profile_identity
+from .douyin_evidence import DOUYIN_HOSTS, profile_identity, room_number
 from .monitor_errors import ProfileLinkError, failure_reason
 
 
@@ -136,6 +136,13 @@ def public_watch_url(url: str, platform: str) -> str:
         parsed = _parse_input(url)
         if parsed.hostname == "v.douyin.com":
             return ""
+        if platform == "douyin" and parsed.hostname != "live.douyin.com":
+            # Unresolved share parameters are private. Use a public profile
+            # path only when its identity agrees with the complete input.
+            identity = profile_identity(parsed._replace(query="").geturl())
+            if identity and identity == profile_identity(parsed.geturl()):
+                return f"https://www.douyin.com/user/{identity}"
+            return ""
         return validate_platform_url(parsed._replace(query="", params="").geturl(), platform)
     except ValueError:
         return ""
@@ -183,6 +190,14 @@ class DouyinAdapter:
         self.client = (DouyinClient(debug=debug) if access is None and room_cache is None else
                        DouyinClient(debug=debug, access=access, room_cache=room_cache))
         self._web_room: tuple[str, str] = ("", "")
+        self.on_room_revoked: Callable[[str], None] | None = None
+        self.client.on_room_revoked = self._revoke_room
+
+    def _revoke_room(self, sec_uid: str) -> None:
+        if self._web_room[0] == sec_uid:
+            self._web_room = (sec_uid, "")
+        if self.on_room_revoked is not None:
+            self.on_room_revoked(sec_uid)
 
     def resolve(self, url: str) -> dict[str, Any]:
         clean = validate_platform_url(url, self.platform)
@@ -190,7 +205,7 @@ class DouyinAdapter:
         if urlparse(final_url).hostname == "live.douyin.com":
             info = self.client.resolve_live_room_url(final_url)
             sec_uid = info["sec_uid"]
-            self._web_room = (sec_uid, _numeric_id(info.get("web_rid")))
+            self._web_room = (sec_uid, room_number(info.get("web_rid")))
             return {"platform": self.platform, "target_id": sec_uid,
                     "nickname": info.get("nickname", ""), "url": info["url"]}
         sec_uid = self.client.extract_sec_uid(final_url)
@@ -205,14 +220,14 @@ class DouyinAdapter:
 
     def check(self, target_url: str) -> dict[str, Any]:
         raw = self.client.check_live(target_url=target_url)
-        status = "unknown" if raw.get("indeterminate") or raw.get("error") else (
-            "live" if raw.get("is_live") else "offline"
-        )
+        conclusive = (isinstance(raw.get("is_live"), bool) and raw.get("determined", True) is True
+                      and not raw.get("indeterminate") and not raw.get("error"))
+        status = ("live" if raw["is_live"] else "offline") if conclusive else "unknown"
         room_id = str(raw.get("room_id") or "")
         sec_uid = self._profile_sec_uid(target_url)
         web_rid = ""
         if sec_uid and not raw.get("discard_web_rid"):
-            web_rid = _numeric_id(raw.get("verified_web_rid"))
+            web_rid = room_number(raw.get("verified_web_rid"))
             if not web_rid and sec_uid == self._web_room[0]:
                 web_rid = self._web_room[1]
         self._web_room = (sec_uid, web_rid)

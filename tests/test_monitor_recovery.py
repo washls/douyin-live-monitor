@@ -716,3 +716,200 @@ def test_huya_bad_shape_recovers_in_continuous_mode_and_once_does_not_retry(monk
     assert service.check_all_once() == {}
     assert replies.call_count == 3
     service.close()
+
+
+def test_slow_post_does_not_delay_same_platform_or_hide_live_status(monkeypatch):
+    from douyin_monitor.application import create_monitor_service
+    from douyin_monitor.platform_clients import DouyinAdapter
+
+    first_started, release, second_checked = threading.Event(), threading.Event(), threading.Event()
+    checked, reports, events = [], [], []
+
+    def check(self, url):
+        key = url.rsplit("/", 1)[1]
+        checked.append(key)
+        if key == "b":
+            second_checked.set()
+        return {"is_live": key == "a", "live_url": url, "nickname": key}
+
+    def post(url, **kwargs):
+        first_started.set()
+        assert release.wait(5)
+        reports.append(kwargs["json"]["event_type"])
+        return Mock(status_code=200)
+
+    monkeypatch.setattr(DouyinAdapter, "resolve", lambda _self, url: {"url": url, "target_id": url})
+    monkeypatch.setattr(DouyinAdapter, "check", check)
+    monkeypatch.setattr(requests, "post", post)
+    service = create_monitor_service(
+        {"enable_daily_intimacy_reminder": False, "channels": [
+            {"type": "webhook", "id": "phone", "config": {"url": "https://example.invalid/local"}}
+        ]}, [streamer("a"), streamer("b")], on_event=events.append)
+    service.initial_offsets = lambda count, delay: [0, 0]
+    thread = threading.Thread(target=service.run)
+    thread.start()
+    try:
+        assert first_started.wait(2)
+        assert second_checked.wait(2)
+        row = service.snapshot()[0]
+        assert row["status"] == "live" and "等待" in row["notification_status"]
+        assert not reports
+        release.set()
+        assert service.wait_for_deliveries(timeout=3)
+        assert reports == ["live"]
+        assert "已受理 1/1" in service.snapshot()[0]["notification_status"]
+    finally:
+        release.set()
+        service.stop()
+        thread.join(5)
+    assert not thread.is_alive() and checked[:2] == ["a", "b"]
+    assert [event["type"] for event in events].count("stopped") == 1
+
+
+@pytest.mark.parametrize("invalidated", ["unknown", "confirming", "reused"])
+def test_pending_live_and_fault_downgrade_revoked_direct_link_before_post(monkeypatch, invalidated):
+    from douyin_monitor.application import create_monitor_service
+    from douyin_monitor.platform_clients import DouyinAdapter
+    from test_push_dispatcher import blocked_slots, config
+
+    entry = streamer("a")
+    direct = "https://live.douyin.com/101"
+    profile = entry["url"]
+    live = {"is_live": True, "nickname": "A", "live_url": direct, "room_id": "202"}
+    revoke = {"is_live": None if invalidated == "unknown" else False,
+              "live_url": profile, "discard_web_rid": True}
+    monkeypatch.setattr(DouyinAdapter, "resolve", lambda self, url: {"target_id": "a", "url": url})
+    monkeypatch.setattr(DouyinAdapter, "check", Mock(side_effect=[live, revoke, live]))
+    post = Mock(return_value=Mock(status_code=204))
+    monkeypatch.setattr(requests, "post", post)
+    service = create_monitor_service({"channels": [config("phone"), config("group")],
+                                      "enable_daily_intimacy_reminder": False}, [entry])
+    service.prepare_all()
+    worker = service._workers["a"]
+    release, _ = blocked_slots(service._push_dispatcher)
+    try:
+        service._record_success("a", worker.check_once())
+        service._start_fault("a", "transient")
+        service._queue_fault_alert("a", "error")
+        assert service._push_dispatcher.pending_count == 4
+        if invalidated == "unknown":
+            with pytest.raises(LiveStatusUnknownError) as error:
+                worker.check_once()
+            service._record_error("a", error.value)
+        else:
+            service._record_success("a", worker.check_once())
+        assert worker.state.stream_live_url == service.snapshot()[0]["live_url"] == profile
+        assert worker.state.notification_sent
+        if invalidated == "reused":
+            worker.check_once()
+            assert worker.state.stream_live_url == direct
+        for event in release:
+            event.set()
+        assert service.wait_for_deliveries(timeout=2)
+        assert post.call_count == 4
+        for call in post.call_args_list:
+            data = call.kwargs["json"]
+            assert data["live_url"] == profile
+            assert direct not in str(data) and "主播主页" in data["body"]
+        assert {r.event_type for r in service.delivery_history} == {"live", "monitor_alert"}
+        assert all(r.all_accepted and len(r.results) == 2 for r in service.delivery_history)
+    finally:
+        for event in release:
+            event.set()
+        service.close()
+
+
+def test_queued_mixed_result_does_not_replay_first_live_in_next_round(monkeypatch):
+    from douyin_monitor.application import create_monitor_service
+    from douyin_monitor.platform_clients import DouyinAdapter
+    from test_push_dispatcher import config
+
+    urls = []
+    seen, release = threading.Event(), threading.Event()
+
+    def post(url, **kwargs):
+        key = url.rsplit("/", 1)[1]
+        urls.append(key)
+        if key == "timeout":
+            seen.set()
+            assert release.wait(4)
+            raise requests.Timeout()
+        return Mock(status_code=204 if key == "phone" else 400)
+
+    monkeypatch.setattr(requests, "post", post)
+    monkeypatch.setattr(DouyinAdapter, "resolve", lambda self, url: {"target_id": "a", "url": url})
+    monkeypatch.setattr(DouyinAdapter, "check", lambda self, url: {
+        "is_live": True, "live_url": url, "nickname": "A", "session_id": "same",
+    })
+    service = create_monitor_service({"channels": [config(n) for n in ("phone", "bad", "timeout")],
+                                      "enable_daily_intimacy_reminder": False}, [streamer("a")])
+    service.prepare_all()
+    worker = service._workers["a"]
+    try:
+        worker.check_once()
+        assert seen.wait(2)
+        worker.check_once()
+        assert worker.state.notification_sent and not service.delivery_history
+        release.set()
+        assert service.wait_for_deliveries(timeout=2)
+        worker.check_once()
+        assert sorted(urls) == ["bad", "phone", "timeout"]
+        report, = service.delivery_history
+        assert [item.status for item in report.results] == ["accepted", "rejected", "unknown"]
+        assert report.streamer_id == "a" and report.run_id and report.sequence == 1
+        for item in report.results:
+            assert 0 < report.confirmed_at <= report.queued_at <= item.started_at <= item.finished_at
+    finally:
+        release.set()
+        service.close()
+
+
+def test_pending_post_revoked_while_fallback_profile_is_still_in_flight(monkeypatch):
+    from douyin_monitor.application import create_monitor_service
+    from douyin_monitor.douyin_client import DouyinClient
+    from test_douyin_client import live_room_page
+    from test_push_dispatcher import blocked_slots, config
+
+    profile = "https://www.douyin.com/user/alice"
+    direct = "https://live.douyin.com/101"
+    good = live_room_page("101", "alice", room={"status": 2, "id_str": "202"})
+    wrong = live_room_page("101", "bob", room={"status": 2, "id_str": "999"})
+    waiting, finished = threading.Event(), threading.Event()
+
+    def fallback(_client, sec_uid):
+        waiting.set()
+        assert finished.wait(5)
+        return {"method": "api", "is_live": True, "determined": True, "web_rid": "101"}
+
+    monkeypatch.setattr(DouyinClient, "_get_live_room_page", Mock(side_effect=[good, good, wrong]))
+    monkeypatch.setattr(DouyinClient, "_ensure_cookies", Mock())
+    monkeypatch.setattr(DouyinClient, "check_live_by_api", fallback)
+    post = Mock(return_value=Mock(status_code=204))
+    monkeypatch.setattr(requests, "post", post)
+    service = create_monitor_service({"channels": [config("phone"), config("group")]},
+                                     [{**streamer("a"), "url": direct}])
+    release, _ = blocked_slots(service._push_dispatcher)
+    pool = ThreadPoolExecutor(max_workers=1)
+    try:
+        service.prepare_all()
+        worker = service._workers["a"]
+        service._record_success("a", worker.check_once())
+        assert service.snapshot()[0]["live_url"] == direct
+        task = pool.submit(worker.check_once)
+        assert waiting.wait(2)
+        for event in release:
+            event.set()
+        assert service.wait_for_deliveries(timeout=2)
+        assert not task.done() and post.call_count == 2
+        assert all(call.kwargs["json"]["live_url"] == profile for call in post.call_args_list)
+        assert worker.state.stream_live_url == service.snapshot()[0]["live_url"] == profile
+        finished.set()
+        result = task.result(timeout=2)
+        assert result["live_url"] == profile and result["discard_web_rid"]
+        assert service.wait_for_deliveries(timeout=1) and post.call_count == 2
+    finally:
+        finished.set()
+        for event in release:
+            event.set()
+        pool.shutdown(wait=True)
+        service.close()

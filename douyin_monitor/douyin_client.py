@@ -11,7 +11,7 @@ import threading
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, Callable
 from urllib.parse import unquote, urljoin, urlparse
 
 import requests
@@ -261,6 +261,7 @@ class DouyinClient:
 
         self._cached_room_id: str = ""
         self._resolved_web_room: tuple[str, str] = ("", "")
+        self.on_room_revoked: Optional[Callable[[str], None]] = None
         self._candidate_web_room: tuple[str, str] = ("", "")
         self._cached_user_info: Dict[str, Any] = {}
         self._cookies_initialized = False
@@ -908,7 +909,11 @@ class DouyinClient:
             rooms = [room for room in self._room_infos_from_html(html)
                      if str(room.get("web_rid") or "") == str(web_rid)]
             if len(rooms) != 1:
-                result["error"] = "room_not_unique_or_missing"
+                # Duplicate stores cannot establish status. A contradictory
+                # identity still invalidates the previously trusted link.
+                mismatch = any(room_identity(info, expected_sec_uid)[1] == "room_identity_mismatch"
+                               for info in rooms)
+                result["error"] = "room_identity_mismatch" if mismatch else "room_not_unique_or_missing"
                 return result
             info = rooms[0]
             anchor = info.get("anchor")
@@ -1227,6 +1232,10 @@ class DouyinClient:
                            expected_sec_uid=sec_uid)
             if room.reason == "room_identity_mismatch":
                 self._resolved_web_room = self._candidate_web_room = ("", "")
+                # The independent profile fallback may block on a network
+                # timeout. Withdraw the link before waiting on it or on disk.
+                if self.on_room_revoked is not None:
+                    self.on_room_revoked(sec_uid)
                 self.room_cache.forget(sec_uid, web_rid)
                 room.result["discard_web_rid"] = True
             elif room.decision is not LiveDecision.UNKNOWN:

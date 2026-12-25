@@ -1030,3 +1030,148 @@ def test_daily_revalidates_date_minute_and_current_list_on_dispatch(monkeypatch,
         assert len(notifier.daily_messages) == 1
         assert notifier.daily_messages[0][1] == clock.now().minute
     service.close()
+
+
+@pytest.mark.parametrize("change", ["new_minute", "new_date", "offline", "disabled", "stop", "subset"])
+def test_queued_daily_checks_fresh_members_and_slot_per_target(monkeypatch, change):
+    from datetime import datetime
+    from douyin_monitor.notifier import MultiChannelNotifier
+    from test_push_dispatcher import blocked_slots, config
+
+    clock = Mock()
+    now = datetime(2026, 12, 1, 23, 57)
+    clock.now.return_value = now
+    monkeypatch.setattr("douyin_monitor.monitor_service.datetime", clock)
+    payloads = []
+
+    def post(url, **kwargs):
+        payloads.append(kwargs["json"])
+        return Mock(status_code=204)
+
+    monkeypatch.setattr("requests.post", post)
+    notifier = MultiChannelNotifier([config("first"), config("second")])
+    dispatcher = notifier.dispatcher
+    service = MonitorService([streamer("a"), streamer("b")], FakeWorker, service_notifier=notifier,
+                             push_dispatcher=dispatcher, startup_notify=True)
+    service.prepare_all()
+    for key in ("a", "b"):
+        service._record_success(key, {"is_live": True, "nickname": f"initial_{key}"})
+    release, _ = blocked_slots(dispatcher)
+    try:
+        service._check_daily_intimacy_reminder()
+        service._check_daily_intimacy_reminder()
+        assert dispatcher.pending_count == 2
+        if change == "new_minute":
+            clock.now.return_value = now.replace(minute=58)
+        elif change == "new_date":
+            clock.now.return_value = now.replace(day=2)
+        elif change == "disabled":
+            service.enable_daily_intimacy_reminder = False
+        elif change == "stop":
+            service.stop()
+        elif change == "subset":
+            service._send_startup_notification()
+            assert service.stop_streamer("a")
+            service._record_success("b", {"is_live": True, "nickname": "current_b"})
+        else:
+            for key in ("a", "b"):
+                service._record_success(key, {"is_live": False})
+        if change in ("new_minute", "new_date"):
+            service._check_daily_intimacy_reminder()
+        for event in release:
+            event.set()
+        assert service.wait_for_deliveries(timeout=2)
+        if change == "subset":
+            assert sorted(p["event_type"] for p in payloads) == ["daily_intimacy"] * 2 + ["startup"] * 2
+            assert all("current_b" in p["body"] and "initial_" not in p["body"] for p in payloads)
+        elif change in ("new_minute", "new_date"):
+            assert len(payloads) == 2
+            assert all(f"还剩 {60 - clock.now().minute} 分钟" in p["body"] for p in payloads)
+            oldest = min(service.delivery_history, key=lambda r: r.sequence)
+            assert all(not target.started_at and target.error_code == "expired" for target in oldest.results)
+            assert sum(r.all_accepted for r in service.delivery_history) == 1
+            assert len(service.delivery_history) == 2
+        else:
+            assert not payloads
+            assert all(r.status == "cancelled" for r in service.delivery_history[0].results)
+    finally:
+        for event in release:
+            event.set()
+        service.close()
+
+
+def test_single_stop_cancels_only_that_owner_and_full_stop_reclaims_workers(monkeypatch):
+    from douyin_monitor.notifier import MultiChannelNotifier
+    from douyin_monitor.push_channels import PushDispatcher, PushMessage
+    from test_push_dispatcher import blocked_slots, config
+
+    post = Mock(return_value=Mock(status_code=200))
+    monkeypatch.setattr("requests.post", post)
+    dispatcher = PushDispatcher(max_pending=2)
+    notifier = MultiChannelNotifier([config()], dispatcher=dispatcher)
+    events = []
+    service = MonitorService([streamer("a"), streamer("b")], FakeWorker, service_notifier=notifier,
+                             push_dispatcher=dispatcher, on_event=events.append)
+    service.prepare_all()
+    release, _ = blocked_slots(dispatcher)
+    try:
+        first = service.submit_notification("a", PushMessage("live", "A"))
+        second = service.submit_notification("b", PushMessage("live", "B"))
+        assert not first.done() and not second.done()
+        assert service.stop_streamer("a")
+        assert first.result(timeout=1).results[0].error_code == "stopped"
+        assert not second.done()
+        release[0].set()
+        assert second.result(timeout=2).all_accepted
+        assert post.call_count == 1 and post.call_args.kwargs["json"]["title"] == "B"
+        assert not service.submit_notification("a", PushMessage("live", "late")).result(timeout=1).all_accepted
+        service.stop()
+        assert not service.wait_for_deliveries(timeout=0)
+    finally:
+        for event in release:
+            event.set()
+        service.close()
+        service.close()
+    assert post.call_count == 1
+    assert sum(e["type"] == "stopped" for e in events) == 1
+    assert dispatcher.wait_idle(timeout=1)
+    assert all(not thread.is_alive() for thread in dispatcher._executor._threads)
+
+
+@pytest.mark.parametrize("kind", ["startup", "daily"])
+def test_empty_aggregate_does_not_consume_last_pending_slot(monkeypatch, kind):
+    from datetime import datetime
+    from douyin_monitor.notifier import MultiChannelNotifier
+    from douyin_monitor.push_channels import PushDispatcher, PushMessage
+    from test_push_dispatcher import blocked_slots, config
+
+    clock = Mock()
+    clock.now.return_value = datetime(2026, 12, 1, 23, 57)
+    monkeypatch.setattr("douyin_monitor.monitor_service.datetime", clock)
+    post = Mock(return_value=Mock(status_code=204))
+    monkeypatch.setattr("requests.post", post)
+    dispatcher = PushDispatcher(max_pending=1)
+    notifier = MultiChannelNotifier([config()], dispatcher=dispatcher)
+    service = MonitorService([streamer("a")], FakeWorker, service_notifier=notifier,
+                             push_dispatcher=dispatcher, startup_notify=True)
+    service.prepare_all()
+    release, _ = blocked_slots(dispatcher)
+    try:
+        service._record_success("a", {"is_live": True})
+        if kind == "startup":
+            service._send_startup_notification()
+        else:
+            service._check_daily_intimacy_reminder()
+        assert dispatcher.pending_count == 1
+        service.stop_streamer("a")
+        next_job = dispatcher.submit(PushMessage("live", "next", streamer_id="b"), notifier.channels)
+        assert not next_job.done()
+        assert service.delivery_history[0].results[0].error_code == "expired"
+        for event in release:
+            event.set()
+        assert next_job.result(timeout=2).all_accepted
+        assert post.call_count == 1
+    finally:
+        for event in release:
+            event.set()
+        service.close()
