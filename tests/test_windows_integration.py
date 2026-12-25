@@ -1,6 +1,8 @@
 from pathlib import Path
 from unittest.mock import Mock
 
+import pytest
+
 from douyin_monitor import windows_integration
 from douyin_monitor.windows_integration import WindowsInstanceGuard
 
@@ -144,7 +146,11 @@ def test_autostart_registry_is_idempotent_and_restorable(monkeypatch, tmp_path):
     windows_integration.restore_autostart_value(old_snapshot, registry)
     assert windows_integration.get_autostart_value(registry) == "old-command"
     assert windows_integration.get_autostart_snapshot(registry) == old_snapshot
-    windows_integration.set_autostart_enabled(False, Path(tmp_path), registry)
+    with pytest.raises(ValueError):
+        windows_integration.set_autostart_enabled(False, tmp_path, registry)
+    assert windows_integration.get_autostart_snapshot(registry) == old_snapshot
+    current = windows_integration.set_autostart_enabled(True, tmp_path, registry, expected=old_snapshot)
+    windows_integration.set_autostart_enabled(False, tmp_path, registry, expected=current)
     assert windows_integration.get_autostart_value(registry) is None
 
 

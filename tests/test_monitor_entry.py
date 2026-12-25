@@ -187,3 +187,25 @@ def test_once_empty_config_exits_without_reading_input(monkeypatch):
         monitor.main()
     assert caught.value.code == 1
     guard.close.assert_called_once()
+
+
+@pytest.mark.parametrize("once", [False, True])
+def test_signal_callback_does_not_log_or_stop_under_scheduler_lock(monkeypatch, once):
+    prepare_cli(monkeypatch, ["--once"] if once else [])
+    guard, service = Mock(), Mock()
+    handlers = {}
+    monkeypatch.setattr(windows_integration.WindowsInstanceGuard, "acquire_monitor", lambda: guard)
+    monkeypatch.setattr(application, "create_monitor_service", lambda *a, **kw: service)
+    monkeypatch.setattr(monitor.signal, "signal", lambda number, fn: handlers.update({number: fn}))
+
+    def locked():
+        for _ in range(2):
+            handlers[monitor.signal.SIGINT](monitor.signal.SIGINT, None)
+        service.stop.assert_not_called()
+        assert service.exit_requested is True
+        return {"one": {"is_live": False}} if once else True
+
+    service.run.side_effect = service.check_all_once.side_effect = locked
+    monitor.main()
+    service.close.assert_called_once()
+    guard.close.assert_called_once()

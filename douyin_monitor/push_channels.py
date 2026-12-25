@@ -161,6 +161,7 @@ class PushChannel:
     """A stateless transport: one invocation submits at most one POST."""
 
     required_status: int | None = None
+    configuration_error = ""
 
     def __init__(self, channel: Mapping[str, Any]):
         self.channel_id = str(channel["id"])
@@ -180,6 +181,8 @@ class PushChannel:
         raise NotImplementedError
 
     def send(self, message: PushMessage) -> ChannelResult:
+        if self.configuration_error:
+            return self.result("rejected", error_code=self.configuration_error)
         started = time.monotonic()
         status, error_code, http_status = "unknown", "transport_error", None
         response = None

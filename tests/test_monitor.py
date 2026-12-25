@@ -389,3 +389,16 @@ class MonitorControlTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_closed_console_does_not_swallow_live_or_end(monkeypatch):
+    client, notifier = Mock(), Mock()
+    client.check_live.side_effect = [{"is_live": flag} for flag in (True, True, False, False, False)]
+    worker = DouyinLiveMonitor({"enable_daily_intimacy_reminder": False},
+                               "https://www.douyin.com/user/test", client=client, notifier=notifier)
+    monkeypatch.setattr("builtins.print", Mock(side_effect=BrokenPipeError))
+    for _ in range(5):
+        worker.check_once()
+    assert worker.state.status == "offline"
+    notifier.send_live_notification.assert_called_once()
+    notifier.send_stream_end_notification.assert_called_once()

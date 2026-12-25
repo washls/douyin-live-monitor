@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import re
 import subprocess
 import sys
 from ctypes import wintypes
@@ -296,14 +297,30 @@ def restore_autostart_value(
             )
 
 
+def autostart_owner(snapshot: Optional[Tuple[Any, int]]) -> str:
+    """Show only the registered config path, never unrelated command arguments."""
+    if snapshot and isinstance(snapshot[0], str):
+        match = re.search(r'(?:^|\s)--config\s+(?:"([^"]+)"|(\S+))', snapshot[0])
+        if match:
+            return match[1] or match[2]
+    return "其他程序或配置（无法识别配置路径）"
+
+
 def set_autostart_enabled(
-    enabled: bool, config_path: Path, registry: Any = None
-) -> None:
-    """Idempotently enable or disable per-user Windows login startup."""
+    enabled: bool, config_path: Path, registry: Any = None, *,
+    expected: Optional[Tuple[Any, int]] = None,
+) -> Optional[Tuple[Any, int]]:
+    """Only replace a registration the user inspected and explicitly selected."""
     registry = _registry_module(registry)
-    desired = build_autostart_command(config_path) if enabled else None
-    current = get_autostart_value(registry)
-    if current == desired:
-        return
-    snapshot = None if desired is None else (desired, registry.REG_SZ)
-    restore_autostart_value(snapshot, registry)
+    command = build_autostart_command(config_path)
+    current = get_autostart_snapshot(registry)
+    if current != expected:
+        if expected is None and enabled and current and current[0] == command:
+            return current
+        raise ValueError("开机自启登记已改变，请重新打开程序核对后再保存")
+    if not enabled and current and current[0] != command:
+        raise ValueError("不能取消其他配置的开机自启")
+    desired = (command, registry.REG_SZ) if enabled else None
+    if current != desired:
+        restore_autostart_value(desired, registry)
+    return desired

@@ -623,3 +623,70 @@ def test_short_link_http_error_is_retryable_and_not_cached(monkeypatch, clock, c
     finally:
         client.close()
         service.close()
+
+
+def test_seven_rounds_profile_candidate_owner_change_and_reopening(tmp_path, monkeypatch):
+    from douyin_monitor.application import create_notifier
+    from douyin_monitor.platform_clients import DouyinAdapter
+    from douyin_monitor.room_cache import RoomCache
+    from test_douyin_client import live_room_page
+
+    url = "https://www.douyin.com/user/alice"
+    direct = "https://live.douyin.com/101"
+    cache = RoomCache(tmp_path / "rooms.json")
+    adapter = DouyinAdapter()
+    client = adapter.client
+    client.room_cache = cache
+    client._ensure_cookies = Mock()
+    good = live_room_page("101", "alice", room={"status": 2, "id_str": "202"})
+    wrong = live_room_page("101", "alice", room={"status": 2, "id_str": "999", "owner": {"sec_uid": "bob"}})
+    client._get_live_room_page = Mock(side_effect=[good, wrong, wrong, wrong, wrong, wrong])
+    live = {"method": "api", "determined": True, "is_live": True, "web_rid": "101", "nickname": "A"}
+    offline = {"method": "api", "determined": True, "is_live": False}
+    client.check_live_by_api = Mock(side_effect=[
+        live, {"method": "api", "error": "unknown"}, {**live, "room_id": "202"},
+        offline, offline, {**live, "room_id": "303"},
+    ])
+    targets = ["https://example.invalid/phone", "https://example.invalid/group"]
+    config = {"channels": [
+        {"id": str(i), "type": "webhook", "config": {"url": target}}
+        for i, target in enumerate(targets)
+    ], "max_repeat_notifications": 0, "enable_daily_intimacy_reminder": False}
+    posts = {key: [] for key in targets}
+
+    def post(target, **kwargs):
+        posts[target].append(kwargs["json"])
+        return Mock(status_code=204)
+
+    monkeypatch.setattr(requests, "post", post)
+    worker = monitor.DouyinLiveMonitor(config, url, client=adapter, notifier=create_notifier(config))
+    service = MonitorService([{**streamer("a"), "url": url}], worker_factory=lambda _: worker)
+    service.prepare_all()
+    try:
+        for index, count in enumerate([1, 1, 1, 1, 1, 1, 2], 1):
+            if index == 3:
+                with pytest.raises(LiveStatusUnknownError) as error:
+                    worker.check_once()
+                service._record_error("a", error.value)
+                assert not cache.lookup("alice") and worker.state.status == "live"
+                assert worker.state.stream_live_url == service.snapshot()[0]["live_url"] == url
+                service._queue_fault_alert("a", "error")
+                assert service._pending_alerts["a", "error"]["live_url"] == url
+            else:
+                result = worker.check_once()
+                service._record_success("a", result)
+                assert result["live_url"] == (direct if index == 2 else url)
+                if index == 1:
+                    client._get_live_room_page.assert_not_called()
+                if index in (2, 4):
+                    assert worker.state.stream_session_id == "202"
+                    assert worker.state.notification_sent and worker.state.repeat_notify_count == 0
+                if index == 5:
+                    assert result["pending_offline"] and worker.state.status == "live"
+            for payloads in posts.values():
+                assert sum(p["event_type"] == "live" for p in payloads) == count
+                assert len(payloads) == count + (index >= 6)
+                assert all(p["live_url"] == url and direct not in p["body"] for p in payloads)
+                assert "主播主页" in payloads[0]["body"]
+    finally:
+        service.close()

@@ -229,7 +229,7 @@ def test_remote_text_is_single_line_and_bounded():
 
 def assert_scaled_layout_controls_remain_accessible(root, path, streamer_id, monkeypatch):
     monkeypatch.setattr(gui_app, "IS_WINDOWS", False)
-    monkeypatch.setattr(gui_app, "is_autostart_enabled", lambda _path: False)
+    monkeypatch.setattr(gui_app, "get_autostart_snapshot", lambda: None)
     monkeypatch.setattr(gui_app.monitor, "load_monitor_state", lambda: {})
     for work_size, scale in (
         ((1920, 1040), 1.0), ((1366, 728), 1.25), ((1366, 728), 2.0)
@@ -310,9 +310,6 @@ def test_real_tk_window_builds_and_selects_first_streamer(tmp_path, monkeypatch,
     )
     monkeypatch.setattr(
         "douyin_monitor.gui_app.messagebox.askyesno", lambda *args, **kwargs: True
-    )
-    monkeypatch.setattr(
-        "douyin_monitor.gui_app.is_autostart_enabled", lambda _path: False
     )
     monkeypatch.setattr("douyin_monitor.gui_app.get_autostart_snapshot", lambda: None)
     monkeypatch.setattr(
@@ -751,8 +748,14 @@ def test_settings_save_rolls_back_autostart_when_config_write_fails(
     app.root = Mock()
     app._settings_values = Mock(return_value=valid_settings())
     old_snapshot = ("old-command", 2)
-    monkeypatch.setattr(gui_app, "get_autostart_snapshot", lambda: old_snapshot)
-    monkeypatch.setattr(gui_app, "set_autostart_enabled", lambda *_args: None)
+    app._autostart_readable = True
+    app._autostart_enabled = False
+    app._autostart_snapshot = old_snapshot
+    written = ("new-command", 1)
+    monkeypatch.setattr(gui_app, "IS_WINDOWS", True)
+    monkeypatch.setattr(gui_app.messagebox, "askyesno", Mock(return_value=True))
+    monkeypatch.setattr(gui_app, "get_autostart_snapshot", lambda: written)
+    monkeypatch.setattr(gui_app, "set_autostart_enabled", lambda *a, **kw: written)
     restore = Mock()
     monkeypatch.setattr(gui_app, "restore_autostart_value", restore)
     monkeypatch.setattr(

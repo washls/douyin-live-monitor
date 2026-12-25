@@ -338,3 +338,24 @@ def test_legacy_custom_url_and_response_body_stay_out_of_logs(monkeypatch, caplo
     assert "PRIVATE_RESPONSE" not in caplog.text
     assert "PRIVATE_TOKEN" not in caplog.text
     assert "example.invalid" not in caplog.text
+
+
+def test_legacy_conflicting_webhooks_stay_editable_but_submit_only_once(monkeypatch, tmp_path):
+    import json
+    import monitor
+    from douyin_monitor.application import create_notifier
+
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps({"channels": [
+        {"id": name, "type": "webhook", "config": {"url": "https://example.invalid/" + suffix}}
+        for name, suffix in [("a", "hooks/item"), ("b", "hooks/%69tem")]
+    ]}))
+    posted = []
+    monkeypatch.setattr(requests, "post", lambda url, **kw: posted.append(url) or Mock(status_code=200))
+    config = monitor.load_config(path)
+    assert len(config["channels"]) == len(json.loads(path.read_bytes())["channels"]) == 2
+    with create_notifier(config) as notifier:
+        assert not notifier.verify_connection()
+        assert len(posted) == 1
+        assert [r.status for r in notifier.last_report.results] == ["accepted", "rejected"]
+        assert notifier.last_report.results[1].error_code == "duplicate_destination"

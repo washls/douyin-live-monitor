@@ -60,7 +60,7 @@ def app(tmp_path, monkeypatch, tk_window, request):
     save_config_atomic(path, config)
     monkeypatch.setattr(monitor, "load_monitor_state", lambda: {})
     monkeypatch.setattr(gui_app, "load_streamer_entries", lambda _path, loaded, _legacy: list(loaded["streamers"]))
-    monkeypatch.setattr(gui_app, "is_autostart_enabled", lambda _path: False)
+    monkeypatch.setattr(gui_app, "get_autostart_snapshot", lambda: None)
     monkeypatch.setattr(MonitorGui, "_start_tray", lambda _self: None)
     for name in ("showinfo", "showerror", "showwarning"):
         monkeypatch.setattr(gui_app.messagebox, name, Mock())
@@ -1125,3 +1125,63 @@ def test_page_buffer_failure_still_paints_and_releases_resources(monkeypatch):
     monkeypatch.setattr(gui_render, "paint_widgets", lambda _widget: events.append("paint"))
     gui_render.present_page(Mock())
     assert events == ["paint", "release"]
+
+
+def test_saving_regular_parameters_leaves_another_autostart_owner_untouched(app, monkeypatch):
+    monkeypatch.setattr(gui_app, "IS_WINDOWS", True)
+    old = ("other.exe --gui --config other.json --autostart", 2)
+    monkeypatch.setattr(gui_app, "get_autostart_snapshot", lambda: old)
+    write = Mock()
+    monkeypatch.setattr(gui_app, "set_autostart_enabled", write)
+    app._load_settings_into_form()
+    app.check_interval_var.set("45")
+    app.save_settings_button.invoke()
+    assert json.loads(app.config_path.read_bytes())["check_interval"] == 45
+    write.assert_not_called()
+
+
+@pytest.mark.parametrize("decision", ["accept", "cancel", "conflict", "unreadable", "rollback"])
+def test_autostart_takeover_and_conflict_from_real_button(app, monkeypatch, decision):
+    from douyin_monitor import windows_integration as win
+    from test_windows_integration import FakeRegistry
+
+    registry = FakeRegistry()
+    other = ('other.exe --gui --config "other config.json" --autostart', 2)
+    external = ("elsewhere", 1)
+    monkeypatch.setattr(gui_app, "IS_WINDOWS", True)
+    monkeypatch.setattr(win, "_registry_module", lambda _registry=None: registry)
+    win.restore_autostart_value(other)
+    monkeypatch.setattr(gui_app, "get_autostart_snapshot", win.get_autostart_snapshot)
+    def command(_path):
+        return "current.exe --gui --config current.json --autostart"
+    monkeypatch.setattr(gui_app, "build_autostart_command", command)
+    monkeypatch.setattr(win, "build_autostart_command", command)
+    if decision == "unreadable":
+        monkeypatch.setattr(gui_app, "get_autostart_snapshot", Mock(side_effect=OSError))
+    app.tray_available = True
+    app._load_settings_into_form()
+    before = app.config_path.read_bytes()
+    assert not app.autostart_var.get()
+    app.check_interval_var.set("45")
+    app.autostart_check.invoke()
+
+    def takeover(_title, text, **kw):
+        assert "other config.json" in text
+        if decision == "conflict":
+            win.restore_autostart_value(external)
+        return decision != "cancel"
+
+    confirm = Mock(side_effect=takeover)
+    monkeypatch.setattr(gui_app.messagebox, "askyesno", confirm)
+    if decision == "rollback":
+        monkeypatch.setattr(gui_app, "save_config_atomic", Mock(side_effect=OSError("disk full")))
+    app.save_settings_button.invoke()
+    assert confirm.call_count == (decision != "unreadable")
+    if decision == "accept":
+        assert win.is_autostart_enabled(app.config_path)
+        app.autostart_check.invoke()
+        app.save_settings_button.invoke()
+        assert win.get_autostart_snapshot() is None
+    else:
+        assert win.get_autostart_snapshot() == (external if decision == "conflict" else other)
+    assert (app.config_path.read_bytes() != before) == (decision in {"accept", "unreadable"})

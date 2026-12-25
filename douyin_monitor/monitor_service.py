@@ -20,6 +20,7 @@ from .streamer_logging import run_with_streamer_context, streamer_log_context
 from .monitor_errors import ProfileLinkError, failure_reason, retry_delay, transient_network_error
 from .platform_clients import MIN_CHECK_INTERVALS, platform_name, public_watch_url
 from .notifier import MultiChannelNotifier
+from .runtime import safe_print
 
 
 logger = logging.getLogger(__name__)
@@ -74,6 +75,7 @@ class MonitorService:
         self.enable_console_stop = enable_console_stop
 
         self.running = False
+        self.exit_requested = False
         self._stop_event = threading.Event()
         self._wake_event = threading.Event()
         self._lock = threading.Lock()
@@ -169,11 +171,19 @@ class MonitorService:
             raise ProfileLinkError("无法从主播链接中提取账号，请使用主播主页或直播间链接")
         return prepared
 
+    def _process_exit_request(self) -> bool:
+        """Handle the signal flag at a scheduler safe point, outside critical sections."""
+        if self.exit_requested and not self._stop_event.is_set():
+            self.stop()
+        return self._stop_event.is_set()
+
     def _bounded_futures(self, executor: ThreadPoolExecutor, jobs: Mapping[str, Callable]):
         """Submit only runnable jobs; the executor never receives a waiting backlog."""
         pending = list(jobs)
         active: Dict[Future, str] = {}
         while pending or active:
+            if self._process_exit_request():
+                pending.clear()
             busy = {self._platform(streamer_id) for streamer_id in active.values()}
             for streamer_id in list(pending):
                 if self._stop_event.is_set():
@@ -196,7 +206,8 @@ class MonitorService:
                 busy.add(platform)
             if not active:
                 break
-            finished, _ = wait(active, return_when=FIRST_COMPLETED)
+            finished, _ = wait(active, timeout=0.2, return_when=FIRST_COMPLETED)
+            self._process_exit_request()
             for future in finished:
                 yield active.pop(future), future
 
@@ -452,6 +463,11 @@ class MonitorService:
             notifier.on_report = lambda report: self.record_delivery(streamer_id, report)
         if self._stop_event.is_set() or self._runtime[streamer_id]["stopped_by_user"]:
             return False, False
+        with self._lock:
+            runtime = self._runtime[streamer_id]
+            if event["platform"] == "douyin" and runtime["live_url"] != event["live_url"]:
+                # A queued alert must not pick up another session's room.
+                event = {**event, "live_url": public_watch_url(runtime["url"], "douyin")}
         with streamer_log_context(streamer_id):
             if event["kind"] == "recovery":
                 success = notifier.send_monitor_recovery(
@@ -688,7 +704,7 @@ class MonitorService:
             return
         with ThreadPoolExecutor(max_workers=1) as executor:
             self._notification_executor = executor
-            while (self._pending_alerts or self._alert_future is not None) and not self._stop_event.is_set():
+            while (self._pending_alerts or self._alert_future is not None) and not self._process_exit_request():
                 self._check_fault_notifications()
                 self._wake_event.wait(0.05)
                 self._wake_event.clear()
@@ -724,11 +740,11 @@ class MonitorService:
                 max_workers=1,
                 thread_name_prefix="monitor-notify",
             )
-            print(
+            safe_print(
                 f"监控已启动，共 {len(worker_ids)} 个主播；"
                 "输入 q 后回车可终止并退出，也可按 Ctrl+C。"
             )
-            while self.running and not self._stop_event.is_set():
+            while self.running and not self._process_exit_request():
                 self._collect_finished()
                 if not self.running:
                     break
@@ -752,7 +768,7 @@ class MonitorService:
                         failed_all = True
                     break
                 timeout = self._seconds_until_next_due()
-                self._wake_event.wait(timeout)
+                self._wake_event.wait(min(timeout, 0.2) if self.enable_console_stop else timeout)
                 self._wake_event.clear()
         except KeyboardInterrupt:
             logger.info("收到中断信号，正在退出")
@@ -835,6 +851,8 @@ class MonitorService:
                 if runtime["stopped_by_user"] or self._stop_event.is_set():
                     return
                 self._apply_platform_cooldown(streamer_id, result)
+                if result.get("discard_web_rid"):
+                    runtime["live_url"] = str(result.get("live_url") or "")
                 runtime.update(status="confirming", method="下一轮复核", last_check=datetime.now().strftime("%m-%d %H:%M"),
                                next_retry="", last_error="", error_kind="", consecutive_unknowns=0)
                 runtime["check_count"] += 1
@@ -844,6 +862,8 @@ class MonitorService:
             exc = LiveStatusUnknownError(str(result.get("error") or "直播状态暂时无法确认"))
             exc.error_kind = str(result.get("error_kind") or "unknown")
             exc.cooldown = result.get("cooldown", 0)
+            if result.get("discard_web_rid"):
+                exc.replacement_url = str(result.get("live_url") or "")
             return self._record_error(streamer_id, exc)
         now_text = datetime.now().strftime("%m-%d %H:%M")
         nickname = (
@@ -888,7 +908,7 @@ class MonitorService:
         with streamer_log_context(streamer_id):
             logger.info(line)
         if is_live or count % 10 == 1:
-            print(line)
+            safe_print(line)
         self._emit("status", streamer_id, result=dict(result))
 
     @staticmethod
@@ -934,6 +954,9 @@ class MonitorService:
             with streamer_log_context(streamer_id):
                 logger.info("主播 %s 的在途检测已取消", streamer_id)
             return interval
+        if hasattr(exc, "replacement_url"):
+            with self._lock:
+                self._runtime[streamer_id]["live_url"] = exc.replacement_url
         self._apply_platform_cooldown(streamer_id, exc)
         self._start_fault(streamer_id, message)
         error_kind = str(getattr(exc, "error_kind", ""))
@@ -1034,18 +1057,18 @@ class MonitorService:
     def stop(self) -> None:
         """Wake the scheduler and request every worker to stop."""
         self.running = False
-        if self._push_dispatcher is not None:
-            self._push_dispatcher.stop()
         self._stop_event.set()
         self._wake_event.set()
         with self._lock:
-            workers = list(self._workers.items()) + list(self._preparing.items())
-            emit_stopped = not self._stopped_emitted
+            if self._stopped_emitted:
+                return
             self._stopped_emitted = True
+            workers = list(self._workers.items()) + list(self._preparing.items())
+        if self._push_dispatcher is not None:
+            self._push_dispatcher.stop()
         for streamer_id, worker in workers:
             run_with_streamer_context(streamer_id, worker.stop)
-        if emit_stopped:
-            self._emit("stopped")
+        self._emit("stopped")
 
     def stop_streamer(self, streamer_id: str) -> bool:
         """Stop one prepared streamer while leaving the other tasks running."""
@@ -1099,11 +1122,11 @@ class MonitorService:
                 except (EOFError, KeyboardInterrupt):
                     return
                 if command in {"q", "quit", "exit", "stop", "退出"}:
-                    print("正在停止全部监控任务...")
+                    safe_print("正在停止全部监控任务...")
                     self.stop()
                     return
                 if command:
-                    print("未知命令；输入 q 后回车退出。")
+                    safe_print("未知命令；输入 q 后回车退出。")
 
         threading.Thread(
             target=listen,

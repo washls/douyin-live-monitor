@@ -74,7 +74,7 @@ def normalize_app_config(mapping: Mapping[str, Any]) -> Dict[str, Any]:
     if not isinstance(close_action, str) or close_action not in CLOSE_ACTIONS:
         raise ValueError("close_action 必须是 exit 或 hide_to_tray")
     config["close_action"] = close_action
-    config.update(normalize_push_config(config))
+    config.update(normalize_push_config(config, allow_conflicts=True))
     for key in ("push_url", "sendkey", "push_uid"):
         config.pop(key, None)
     normalize_streamers(config)

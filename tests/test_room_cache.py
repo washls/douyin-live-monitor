@@ -77,3 +77,14 @@ def test_restart_rechecks_identity_and_rejects_wrong_cache(tmp_path):
         client.check_live_by_room_page.assert_called_with("102", expected_sec_uid="test")
     finally:
         client.close()
+
+
+def test_late_wrong_owner_evidence_cannot_evict_newer_verified_room(tmp_path):
+    path = tmp_path / "rooms.json"
+    cache = RoomCache(path)
+    cache.remember("alice", "101")
+    cache.remember("alice", "102")
+    cache.forget("alice", "101")
+    assert RoomCache(path).lookup("alice") == "102"
+    cache.forget("alice", "102")
+    assert not RoomCache(path).lookup("alice")

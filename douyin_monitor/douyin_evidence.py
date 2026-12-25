@@ -47,6 +47,27 @@ def _user_state(user: dict, room: dict, *, webcast: bool = False) -> Optional[bo
     return states.pop() if len(states) == 1 else None
 
 
+def matching_identities(sec_uid: str, *accounts: Any) -> bool:
+    """All identities present in one source must refer to the same account."""
+    return all(account.get("sec_uid", sec_uid) == sec_uid
+               for account in accounts if isinstance(account, dict))
+
+
+def room_identity(info: dict, expected: Optional[str] = None) -> tuple[str, str]:
+    """Use the same proof for initial URL resolution and every later poll."""
+    anchor = info.get("anchor")
+    actual = anchor.get("sec_uid") if isinstance(anchor, dict) else None
+    room = info.get("room") if isinstance(info.get("room"), dict) else {}
+    accounts = (anchor, info.get("owner"), room.get("owner"), room.get("anchor"))
+    if expected and not matching_identities(expected, *accounts):
+        return "", "room_identity_mismatch"
+    if not isinstance(actual, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", actual):
+        return "", "room_identity_missing"
+    if not matching_identities(actual, *accounts):
+        return "", "room_identity_mismatch"
+    return actual, ""
+
+
 def read_user(result: Dict[str, Any], user: Any, sec_uid: str, *,
                page_room: Any = None, webcast: bool = False) -> None:
     """Bind status and metadata to the requested profile, even when status is absent."""
@@ -62,9 +83,9 @@ def read_user(result: Dict[str, Any], user: Any, sec_uid: str, *,
             room = {}
     if not isinstance(room, dict):
         room = {}
-    for identity in (user, room.get("owner"), room.get("anchor")):
-        if isinstance(identity, dict) and identity.get("sec_uid", sec_uid) != sec_uid:
-            return
+    if not matching_identities(sec_uid, user, user.get("owner"), user.get("anchor"),
+                               room.get("owner"), room.get("anchor")):
+        return
     result["nickname"] = str(user.get("nickname") or "")
     result["title"] = str(room.get("title") or room.get("room_title") or "")
     result["room_id"] = room_number(

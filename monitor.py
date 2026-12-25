@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Dict, Any, Callable, Optional
 
 from douyin_monitor.douyin_client import DouyinClient
+from douyin_monitor.runtime import safe_print as _safe_print
 from douyin_monitor.platform_clients import create_platform_client, infer_platform, platform_name
 from douyin_monitor.monitor_service import (
     LiveStatusUnknownError,
@@ -206,8 +207,8 @@ def prompt_serverchan_config(config_path: Path, config: Dict[str, Any]) -> Dict[
     """Compatibility prompt for callers configuring a single ServerChan destination."""
     from getpass import getpass
 
-    print("Server酱 Max 推送配置（兼容旧版）")
-    print("在 https://max.ft07.com 复制 SendKey，旧版可到 https://max.ft07.com/mo3 开启接管。")
+    _safe_print("Server酱 Max 推送配置（兼容旧版）")
+    _safe_print("在 https://max.ft07.com 复制 SendKey，旧版可到 https://max.ft07.com/mo3 开启接管。")
 
     while True:
         try:
@@ -217,10 +218,10 @@ def prompt_serverchan_config(config_path: Path, config: Dict[str, Any]) -> Dict[
             uid = input("请输入旧版 UID：") if needs_legacy_uid(value) else ""
             settings = input_config(value, uid)
         except (EOFError, KeyboardInterrupt):
-            print("\n已取消，跳过推送配置")
+            _safe_print("\n已取消，跳过推送配置")
             break
         except ValueError as exc:
-            print(exc)
+            _safe_print(exc)
         else:
             if "channels" in config:
                 config["channels"].append({
@@ -231,7 +232,7 @@ def prompt_serverchan_config(config_path: Path, config: Dict[str, Any]) -> Dict[
                 config.update(push_url=settings["push_url"], sendkey=settings["sendkey"], push_uid=settings["uid"])
             try:
                 save_config_atomic(config_path, config)
-                print("Server酱配置已保存")
+                _safe_print("Server酱配置已保存")
             except OSError as e:
                 logger.warning(f"保存配置失败: {e}")
             break
@@ -290,63 +291,63 @@ def prompt_target_url(*, use_previous: bool = True) -> str:
     prev_nick = prev_state.get("nickname", "")
     prev_time = prev_state.get("last_monitored_at", "")
 
-    print()
-    print("=" * 50)
-    print(f"         Douyin Live Monitor  v{APP_VERSION}")
-    print("=" * 50)
-    print()
+    _safe_print()
+    _safe_print("=" * 50)
+    _safe_print(f"         Douyin Live Monitor  v{APP_VERSION}")
+    _safe_print("=" * 50)
+    _safe_print()
 
     if prev_url:
         # Previous streamer exists — ask to continue or switch
-        print("📌 上次监控的主播:")
+        _safe_print("📌 上次监控的主播:")
         if prev_nick:
-            print(f"   昵称: {prev_nick}")
-        print(f"   链接: {prev_url}")
+            _safe_print(f"   昵称: {prev_nick}")
+        _safe_print(f"   链接: {prev_url}")
         if prev_time:
-            print(f"   上次监控时间: {prev_time}")
-        print()
-        print("是否继续监控该主播？")
-        print("  [Y] 是，继续监控")
-        print("  [N] 否，切换新主播")
-        print("  [Q] 退出")
-        print()
+            _safe_print(f"   上次监控时间: {prev_time}")
+        _safe_print()
+        _safe_print("是否继续监控该主播？")
+        _safe_print("  [Y] 是，继续监控")
+        _safe_print("  [N] 否，切换新主播")
+        _safe_print("  [Q] 退出")
+        _safe_print()
 
         while True:
             try:
                 choice = input("请输入选择 (Y/N/Q): ").strip().upper()
             except (EOFError, KeyboardInterrupt):
-                print("\n已取消")
+                _safe_print("\n已取消")
                 sys.exit(0)
 
             if choice in ("Y", "YES"):
-                print(f"\n✅ 继续监控: {prev_nick or prev_url}")
-                print()
+                _safe_print(f"\n✅ 继续监控: {prev_nick or prev_url}")
+                _safe_print()
                 return prev_url
             elif choice in ("N", "NO"):
-                print("\n🔄 准备切换新主播...")
-                print()
+                _safe_print("\n🔄 准备切换新主播...")
+                _safe_print()
                 break  # Fall through to new URL prompt
             elif choice in ("Q", "QUIT", "EXIT"):
-                print("\n👋 已退出")
+                _safe_print("\n👋 已退出")
                 sys.exit(0)
             else:
-                print("❌ 无效输入，请输入 Y (继续) / N (切换) / Q (退出)")
+                _safe_print("❌ 无效输入，请输入 Y (继续) / N (切换) / Q (退出)")
 
     # Prompt for new target URL
-    print("请粘贴要监控的主播主页链接:")
-    print("示例: https://v.douyin.com/xxxxx/")
-    print("       https://www.douyin.com/user/xxxxx")
-    print()
+    _safe_print("请粘贴要监控的主播主页链接:")
+    _safe_print("示例: https://v.douyin.com/xxxxx/")
+    _safe_print("       https://www.douyin.com/user/xxxxx")
+    _safe_print()
 
     while True:
         try:
             url = input("链接: ").strip()
         except (EOFError, KeyboardInterrupt):
-            print("\n已取消")
+            _safe_print("\n已取消")
             sys.exit(0)
 
         if not url:
-            print("❌ 链接不能为空，请重新输入")
+            _safe_print("❌ 链接不能为空，请重新输入")
             continue
 
         # Clean the input: extract just the URL portion
@@ -367,11 +368,11 @@ def prompt_target_url(*, use_previous: bool = True) -> str:
         try:
             url = validate_streamer_url(url)
         except ValueError as exc:
-            print(f"⚠️  {exc}，请确认后重新输入")
+            _safe_print(f"⚠️  {exc}，请确认后重新输入")
             continue
 
-        print(f"\n✅ 已设置监控目标: {url}")
-        print()
+        _safe_print(f"\n✅ 已设置监控目标: {url}")
+        _safe_print()
         return url
 
 
@@ -489,7 +490,7 @@ class DouyinLiveMonitor:
         line = f"🔴 {nickname} 开播! 房间 {room_id}"
         if title:
             line += f"  {title[:30]}"
-        print(line)
+        _safe_print(line)
         logger.info(f"[LIVE] 检测到开播! 博主: {nickname}, 房间: {room_id}")
 
         success = self.notifier.send_live_notification(
@@ -581,7 +582,7 @@ class DouyinLiveMonitor:
         room_id = info.get("room_id", "")
         title = info.get("title", "")
 
-        print(f"\n⏰ 每日亲密度提醒 (23:{minute}) - {nickname} 仍在直播!")
+        _safe_print(f"\n⏰ 每日亲密度提醒 (23:{minute}) - {nickname} 仍在直播!")
         logger.info(f"[亲密度提醒] 23:{minute} - {nickname} 亲密度即将刷新")
 
         success = self.notifier.send_daily_intimacy_reminder(
@@ -606,7 +607,7 @@ class DouyinLiveMonitor:
         nickname = self.state.streamer_nickname
         duration = self.state._format_duration()
 
-        print(f"⚫ {nickname} 已下播 (时长 {duration})")
+        _safe_print(f"⚫ {nickname} 已下播 (时长 {duration})")
         logger.info(f"[OFFLINE] 直播结束: {nickname}")
 
         self.notifier.send_stream_end_notification(
@@ -639,11 +640,16 @@ class DouyinLiveMonitor:
         else:
             result = self.client.check_live(target_url=self.target_url)
         self._raise_if_stopped()
+        if result.get("discard_web_rid"):
+            # Revoke the link even when the status must wait for another poll.
+            self.state.stream_live_url = str(result.get("live_url") or "")
         if result.get("indeterminate") or not isinstance(result.get("is_live"), bool):
             reason = result.get("error") or "所有检测方法均无法确认状态"
             error = LiveStatusUnknownError(f"直播状态暂时无法确认: {reason}")
             error.error_kind = result.get("error_kind", "unknown")
             error.cooldown = result.get("cooldown", 0)
+            if result.get("discard_web_rid"):
+                error.replacement_url = self.state.stream_live_url
             raise error
 
         # Update state
@@ -732,13 +738,13 @@ def _load_streamer_entries(
 def _print_streamers(entries: list[Dict[str, Any]]) -> None:
     """Print the configured streamer list without exposing push secrets."""
     if not entries:
-        print("尚未配置主播。")
+        _safe_print("尚未配置主播。")
         return
-    print(f"已配置 {len(entries)} 个主播:")
+    _safe_print(f"已配置 {len(entries)} 个主播:")
     for entry in entries:
         status = "启用" if entry.get("enabled", True) else "停用"
         label = entry.get("label") or "未命名"
-        print(f"  [{status}] [{platform_name(entry.get('platform', 'douyin'))}] {entry['id']}  {label}  {entry['url']}")
+        _safe_print(f"  [{status}] [{platform_name(entry.get('platform', 'douyin'))}] {entry['id']}  {label}  {entry['url']}")
 
 
 def _confirm_remove(entry: Dict[str, Any], assume_yes: bool) -> bool:
@@ -772,7 +778,7 @@ def _handle_streamer_command(
     if args.add_streamer:
         entry = add_streamer(config, args.add_streamer, label=args.label or "")
         save_config_atomic(config_path, config)
-        print(f"已添加主播: {entry['id']}  {entry['url']}")
+        _safe_print(f"已添加主播: {entry['id']}  {entry['url']}")
         return True
 
     if args.remove_streamer:
@@ -787,34 +793,26 @@ def _handle_streamer_command(
         if entry is None:
             raise ValueError(f"未找到主播 ID: {args.remove_streamer}")
         if not _confirm_remove(entry, args.yes):
-            print("已取消删除。")
+            _safe_print("已取消删除。")
             return True
         removed = remove_streamer(config, args.remove_streamer)
         save_config_atomic(config_path, config)
-        print(f"已删除主播: {removed['id']}  {removed['url']}")
+        _safe_print(f"已删除主播: {removed['id']}  {removed['url']}")
         return True
 
     if args.enable_streamer:
         entry = set_streamer_enabled(config, args.enable_streamer, True)
         save_config_atomic(config_path, config)
-        print(f"已启用主播: {entry['id']}  {entry['url']}")
+        _safe_print(f"已启用主播: {entry['id']}  {entry['url']}")
         return True
 
     if args.disable_streamer:
         entry = set_streamer_enabled(config, args.disable_streamer, False)
         save_config_atomic(config_path, config)
-        print(f"已停用主播: {entry['id']}  {entry['url']}")
+        _safe_print(f"已停用主播: {entry['id']}  {entry['url']}")
         return True
 
     return False
-
-
-def _safe_print(value: str) -> None:
-    """Print safely on legacy Windows consoles."""
-    try:
-        print(value)
-    except UnicodeEncodeError:
-        print(value.encode("ascii", errors="replace").decode("ascii"))
 
 
 def _print_once_results(
@@ -1032,12 +1030,12 @@ def main():
         if args.test or args.test_channel or args.list_channels:
             try:
                 config = load_config(config_path, persist_migration=False)
-                push = normalize_push_config(config)
+                push = normalize_push_config(config, allow_conflicts=True)
                 if args.list_channels:
                     selected = set(push["selected_channel_ids"])
                     for channel in push["channels"]:
                         active = push["push_mode"] == "all" or channel["id"] in selected
-                        print(f"{channel['id']}  {channel['name']}  {CHANNEL_TYPES[channel['type']]}  {'选用' if active else '未选用'}")
+                        _safe_print(f"{channel['id']}  {channel['name']}  {CHANNEL_TYPES[channel['type']]}  {'选用' if active else '未选用'}")
                     return
                 if args.test_channel:
                     if not any(item["id"] == args.test_channel for item in push["channels"]):
@@ -1081,7 +1079,7 @@ def main():
                 logger.error("无法保存主播: %s", exc)
                 sys.exit(2)
             entries = list(config["streamers"])
-            print(f"已保存主播: {entry['id']}  {entry['url']}")
+            _safe_print(f"已保存主播: {entry['id']}  {entry['url']}")
 
         active_entries = enabled_streamers(entries)
         if not active_entries:
@@ -1103,12 +1101,15 @@ def main():
             sys.exit(2)
 
         def signal_handler(sig, frame):
-            logger.info("\n收到退出信号...")
-            service.stop()
+            # A Python signal can interrupt the very lock needed by stop() or logging.
+            service.exit_requested = True
 
-        signal.signal(signal.SIGINT, signal_handler)
+        signals = [signal.SIGINT]
         if hasattr(signal, "SIGTERM"):
-            signal.signal(signal.SIGTERM, signal_handler)
+            signals.append(signal.SIGTERM)
+        previous = {sig: signal.getsignal(sig) for sig in signals}
+        for sig in signals:
+            signal.signal(sig, signal_handler)
 
         try:
             if args.once:
@@ -1128,7 +1129,11 @@ def main():
             logger.error(f"程序异常: {e}", exc_info=True)
             sys.exit(1)
         finally:
-            service.close()
+            try:
+                service.close()
+            finally:
+                for sig, handler in previous.items():
+                    signal.signal(sig, handler)
     finally:
         if instance_guard is not None:
             instance_guard.close()

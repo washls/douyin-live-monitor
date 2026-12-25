@@ -1108,3 +1108,19 @@ def test_html_live_link_fallback_never_uses_web_number_as_session(monkeypatch, s
         assert "web_rid" not in result
     finally:
         client.close()
+
+
+@pytest.mark.parametrize("role", ["owner", "anchor"])
+def test_conflicting_inner_room_identity_is_rejected_on_resolution_and_poll(monkeypatch, role):
+    client = DouyinClient()
+    page = live_room_page("101", "alice", room={"status": 2, "title": "wrong", role: {"sec_uid": "bob"}})
+    monkeypatch.setattr(client, "_get_live_room_page", lambda _url: page)
+    try:
+        result = client.check_live_by_room_page("101", expected_sec_uid="alice")
+        assert not result["determined"] and result["error"] == "room_identity_mismatch"
+        assert not result["title"] and not result["room_id"]
+        with pytest.raises(douyin_client.ProfileAccessError):
+            client.resolve_live_room_url("https://live.douyin.com/101")
+        assert not client.room_cache.lookup("alice")
+    finally:
+        client.close()

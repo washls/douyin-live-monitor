@@ -945,3 +945,46 @@ def test_fault_link_excludes_tracking_and_unresolved_short_links(url, expected):
     service._queue_fault_alert("one", "error")
     assert service._pending_alerts["one", "error"]["live_url"] == expected
     service.close()
+
+
+def test_bad_console_keeps_reporting_success(monkeypatch):
+    events = []
+    service = MonitorService([streamer("a")], worker_factory=FakeWorker, on_event=events.append)
+    monkeypatch.setattr("builtins.print", Mock(side_effect=OSError("closed pipe")))
+    service._record_success("a", {"is_live": True})
+    assert service.snapshot()[0]["status"] == "live"
+    assert events[-1]["type"] == "status"
+
+
+@pytest.mark.parametrize("once", [True, False])
+def test_exit_intent_interrupts_single_check_and_long_wait(monkeypatch, once):
+    worker = FakeWorker(streamer("one"))
+    entered = threading.Event()
+    released = threading.Event()
+    events = []
+
+    def check():
+        entered.set()
+        if once:
+            assert released.wait(4)
+        return worker.result
+
+    worker.check_once = check
+    worker.stop = released.set
+    service = MonitorService([worker.entry], worker_factory=lambda _: worker, check_interval=86400,
+                             on_event=events.append, enable_console_stop=True)
+    monkeypatch.setattr(service, "_start_stop_listener", lambda: None)
+    thread = threading.Thread(target=service.check_all_once if once else service.run)
+    thread.start()
+    try:
+        assert entered.wait(2)
+        with service._lock:
+            service.exit_requested = True
+            service.exit_requested = True
+        thread.join(2)
+        assert not thread.is_alive() and released.is_set()
+    finally:
+        released.set()
+        service.close()
+        thread.join(3)
+    assert [event["type"] for event in events].count("stopped") == 1

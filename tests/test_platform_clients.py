@@ -511,8 +511,8 @@ def test_douyin_live_room_resolves_profile_and_keeps_session_separate(monkeypatc
 
 
 @pytest.mark.parametrize("web_rid,expected_url", [
-    ("100000002", "https://live.douyin.com/100000002"),
-    (100000002, "https://live.douyin.com/100000002"),
+    ("100000002", "https://www.douyin.com/user/synthetic_user"),
+    (100000002, "https://www.douyin.com/user/synthetic_user"),
     ("synthetic_session", "https://www.douyin.com/user/synthetic_user"),
     (True, "https://www.douyin.com/user/synthetic_user"),
     ("0", "https://www.douyin.com/user/synthetic_user"),
@@ -536,12 +536,12 @@ def test_douyin_bound_web_room_does_not_cross_target_identity(monkeypatch):
     assert result["live_url"] == "https://www.douyin.com/user/another_synthetic_user"
 
 
-def test_douyin_new_web_room_metadata_replaces_only_bound_room(monkeypatch):
+def test_douyin_only_verified_metadata_replaces_bound_room(monkeypatch):
     monkeypatch.setattr(clients, "DouyinClient", FakeDouyinIdentity)
     adapter = clients.create_platform_client("douyin")
     prepared = adapter.resolve("https://live.douyin.com/100000001")
     adapter.client.results = [
-        {"is_live": True, "room_id": "synthetic_session", "web_rid": "100000002"},
+        {"is_live": True, "room_id": "synthetic_session", "verified_web_rid": "100000002"},
         {"is_live": False},
     ]
     assert adapter.check(prepared["url"])["live_url"] == "https://live.douyin.com/100000002"

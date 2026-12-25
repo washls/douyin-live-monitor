@@ -242,3 +242,28 @@ def test_unsigned_query_parameters_are_preserved():
     targets = [channel("dingtalk", key, webhook_url=f"https://example.invalid/h?sign={key}")
                for key in ("one", "two")]
     assert len(normalize_push_config({"channels": targets})["channels"]) == 2
+
+
+@pytest.mark.parametrize("path", ["/hooks/%69tem", "/old/../hooks/item", "/hooks/./item"])
+def test_webhook_duplicate_uses_prepared_request_path(path):
+    import requests
+
+    first = "https://example.invalid/hooks/item?key=hidden"
+    second = "https://example.invalid" + path + "?key=hidden"
+    assert requests.Request("POST", first).prepare().path_url == requests.Request("POST", second).prepare().path_url
+    with pytest.raises(ValueError, match="目的地重复") as error:
+        normalize_push_config({"channels": [channel(url=first), channel(channel_id="two", url=second)]})
+    assert "hidden" not in str(error.value)
+
+
+@pytest.mark.parametrize("suffix", ["Item", "%2Fitem", "item?scope=two", "sub%2Fitem"])
+def test_webhook_distinct_prepared_paths_and_queries_survive(suffix):
+    channels = [channel(url="https://example.invalid/hooks/item"),
+                channel(channel_id="two", url="https://example.invalid/hooks/" + suffix)]
+    assert len(normalize_push_config({"channels": channels})["channels"]) == 2
+
+
+def test_query_value_order_for_repeated_keys_remains_significant():
+    channels = [channel(url="https://example.invalid/h?to=a&to=b"),
+                channel(channel_id="two", url="https://example.invalid/h?to=b&to=a")]
+    assert len(normalize_push_config({"channels": channels})["channels"]) == 2

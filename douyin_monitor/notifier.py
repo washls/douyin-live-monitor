@@ -11,6 +11,7 @@ from .push_channels import (
     DeliveryReport, PushDispatcher, PushMessage, ServerChanChannel, create_push_channel, markdown_to_text,
 )
 from .serverchan import parse_target
+from .push_config import channel_issues
 
 logger = logging.getLogger(__name__)
 
@@ -423,6 +424,8 @@ class MultiChannelNotifier(NotificationFormatter):
 
         self._channel_configs = deepcopy(tuple(channels))
         self.channels = tuple(create_push_channel(channel) for channel in self._channel_configs)
+        for channel, issue in zip(self.channels, channel_issues(self._channel_configs)):
+            channel.configuration_error = issue
         self.dispatcher = dispatcher if dispatcher is not None else PushDispatcher()
         self.owns_dispatcher = dispatcher is None
         self.on_report = on_report

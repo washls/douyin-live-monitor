@@ -6,6 +6,8 @@ import re
 from typing import Any, Mapping
 from urllib.parse import parse_qsl, urlsplit
 
+import requests
+
 from .serverchan import parse_target
 
 
@@ -181,10 +183,18 @@ def destination_query(query: str, *, signed_dingtalk: bool) -> list[tuple[str, s
 
 
 def _url_identity(value: str, *, signed_dingtalk: bool = False) -> tuple:
-    parsed = urlsplit(value)
+    # Delegate dot segments, IDNA, quoting and unreserved escapes to the same
+    # Requests implementation that will prepare the actual POST.
+    try:
+        prepared = requests.PreparedRequest()
+        prepared.prepare_url(value, None)
+        parsed = urlsplit(prepared.url)
+    except (ValueError, requests.RequestException):
+        raise ValueError("推送渠道地址格式无效") from None
     return (
         parsed.scheme, parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80),
-        parsed.path or "/", tuple(sorted(destination_query(parsed.query, signed_dingtalk=signed_dingtalk))),
+        parsed.path or "/", tuple(sorted(destination_query(parsed.query, signed_dingtalk=signed_dingtalk),
+                                        key=lambda pair: pair[0])),
     )
 
 
@@ -206,7 +216,7 @@ def _destination(channel: Mapping[str, Any]) -> tuple:
     )
 
 
-def normalize_push_config(mapping: Mapping[str, Any]) -> dict[str, Any]:
+def normalize_push_config(mapping: Mapping[str, Any], *, allow_conflicts: bool = False) -> dict[str, Any]:
     """Normalize only push settings; an explicit empty list stays empty."""
     if not isinstance(mapping, Mapping):
         raise ValueError("配置根节点必须是对象")
@@ -234,7 +244,7 @@ def normalize_push_config(mapping: Mapping[str, Any]) -> dict[str, Any]:
         if channel["id"] in ids:
             raise ValueError("推送渠道 ID 重复")
         destination = _destination(channel)
-        if destination in destinations:
+        if not allow_conflicts and destination in destinations:
             raise ValueError("推送渠道目的地重复")
         ids.add(channel["id"])
         destinations.add(destination)
@@ -253,11 +263,20 @@ def normalize_push_config(mapping: Mapping[str, Any]) -> dict[str, Any]:
 
 def selected_channels(mapping: Mapping[str, Any]) -> list[dict[str, Any]]:
     """Return destinations in their configured order without changing selection."""
-    config = normalize_push_config(mapping)
+    config = normalize_push_config(mapping, allow_conflicts=True)
     if config["push_mode"] == "all":
         return config["channels"]
     selected = set(config["selected_channel_ids"])
     return [channel for channel in config["channels"] if channel["id"] in selected]
+
+
+def channel_issues(channels):
+    """Keep invalid legacy entries editable and report them without submitting a POST."""
+    destinations = set()
+    for channel in channels:
+        destination = _destination(channel)
+        yield "duplicate_destination" if destination in destinations else ""
+        destinations.add(destination)
 
 
 def has_push_targets(mapping: Mapping[str, Any]) -> bool:

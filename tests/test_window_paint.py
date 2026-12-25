@@ -20,7 +20,7 @@ def paint_app(tmp_path, monkeypatch, tk_window):
     save_config_atomic(path, config)
     monkeypatch.setattr(monitor, "load_monitor_state", lambda: {})
     monkeypatch.setattr(gui_app, "load_streamer_entries", lambda _path, loaded, _state: list(loaded["streamers"]))
-    monkeypatch.setattr(gui_app, "is_autostart_enabled", lambda _path: False)
+    monkeypatch.setattr(gui_app, "get_autostart_snapshot", lambda: None)
     monkeypatch.setattr(gui_app, "get_display_scale", lambda _root: 1.0)
     monkeypatch.setattr(gui_app, "get_work_area", lambda _root: (0, 0, 1920, 1040))
     monkeypatch.setattr(MonitorGui, "_start_tray", lambda _self: None)

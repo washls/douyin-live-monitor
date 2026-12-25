@@ -78,9 +78,13 @@ class RoomCache:
             self._prune(now)
             self._save()
 
-    def forget(self, sec_uid: str) -> None:
+    def forget(self, sec_uid: str, web_rid: str = "") -> None:
         with self._lock:
-            if self._entries.pop(_key(sec_uid), None):
+            # A late mismatch must not invalidate a newer, verified association.
+            key = _key(sec_uid)
+            if web_rid and self._entries.get(key, {}).get("web_rid") != web_rid:
+                return
+            if self._entries.pop(key, None):
                 self._save()
 
     def _save(self) -> None:

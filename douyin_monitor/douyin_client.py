@@ -17,7 +17,7 @@ from urllib.parse import unquote, urljoin, urlparse, parse_qs
 
 import requests
 from requests.adapters import HTTPAdapter
-from .douyin_evidence import api_success, read_user, room_number, room_state
+from .douyin_evidence import api_success, read_user, room_identity, room_number, room_state
 from .room_cache import RoomCache
 from .monitor_errors import ProfileAccessError, ProfileDNSError, ProfileLinkError, failure_reason
 
@@ -270,6 +270,7 @@ class DouyinClient:
 
         self._cached_room_id: str = ""
         self._resolved_web_room: tuple[str, str] = ("", "")
+        self._candidate_web_room: tuple[str, str] = ("", "")
         self._cached_user_info: Dict[str, Any] = {}
         self._cookies_initialized = False
         self._last_auth_refresh_at = float("-inf")
@@ -702,19 +703,16 @@ class DouyinClient:
             if exc.error_kind == "restricted":
                 self.access.observe("room_page", self._monotonic(), restricted=True, verified=False)
             raise
-        matches = {}
-        for room in self._room_infos_from_html(html):
-            anchor = room.get("anchor")
-            if str(room.get("web_rid") or "") != expected_web_rid or not isinstance(anchor, dict):
-                continue
-            sec_uid = anchor.get("sec_uid")
-            if not isinstance(sec_uid, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,256}', sec_uid):
-                continue
-            matches[sec_uid] = str(anchor.get("nickname") or "")
-        if len(matches) != 1:
+        rooms = [info for info in self._room_infos_from_html(html)
+                 if room_number(info.get("web_rid")) == expected_web_rid]
+        if len(rooms) != 1:
             raise ProfileAccessError("抖音直播间暂未提供唯一主播身份")
-        sec_uid, nickname = next(iter(matches.items()))
+        sec_uid, error = room_identity(rooms[0])
+        if error:
+            raise ProfileAccessError("抖音直播间暂未提供唯一主播身份")
+        nickname = str(rooms[0]["anchor"].get("nickname") or "")
         self.access.observe("room_page", self._monotonic(), restricted=False, verified=True)
+        self._candidate_web_room = ("", "")
         self._resolved_web_room = (sec_uid, expected_web_rid)
         self.room_cache.remember(sec_uid, expected_web_rid)
         return {"sec_uid": sec_uid, "nickname": nickname, "web_rid": expected_web_rid,
@@ -936,14 +934,11 @@ class DouyinClient:
                 return result
             info = rooms[0]
             anchor = info.get("anchor")
-            if expected_sec_uid is not None:
-                identity = anchor.get("sec_uid") if isinstance(anchor, dict) else None
-                if not isinstance(identity, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", identity):
-                    result["error"] = "room_identity_missing"
-                    return result
-                if identity != expected_sec_uid:
-                    result["error"] = "room_identity_mismatch"
-                    return result
+            _identity, error = room_identity(info, expected_sec_uid)
+            if error:
+                result["error"] = error
+                return result
+            result["verified_web_rid"] = web_rid
             room = info.get("room")
             if not isinstance(room, dict):
                 return result
@@ -1230,8 +1225,8 @@ class DouyinClient:
 
         # A room number is only a routing hint. Each page must prove the identity again.
         now = self._monotonic()
-        web_rid = (self._resolved_web_room[1] if self._resolved_web_room[0] == sec_uid
-                   else self.room_cache.lookup(sec_uid))
+        web_rid = next((rid for uid, rid in (self._candidate_web_room, self._resolved_web_room)
+                        if uid == sec_uid and rid), "") or self.room_cache.lookup(sec_uid)
         if self._review.account != sec_uid:
             self._review = _Review(account=sec_uid)
         review = self._review
@@ -1253,11 +1248,13 @@ class DouyinClient:
             room = primary("room_page", self.check_live_by_room_page, web_rid,
                            expected_sec_uid=sec_uid)
             if room.reason == "room_identity_mismatch":
-                self._resolved_web_room = ("", "")
-                self.room_cache.forget(sec_uid)
+                self._resolved_web_room = self._candidate_web_room = ("", "")
+                self.room_cache.forget(sec_uid, web_rid)
                 room.result["discard_web_rid"] = True
             elif room.decision is not LiveDecision.UNKNOWN:
+                self._candidate_web_room = ("", "")
                 self._resolved_web_room = (sec_uid, web_rid)
+                room.result["verified_web_rid"] = web_rid
                 self.room_cache.remember(sec_uid, web_rid)
             reliable.append(room)
             return room
@@ -1274,7 +1271,7 @@ class DouyinClient:
             if candidate and candidate != web_rid:
                 # A live profile can notify immediately. Verify its hint next poll
                 # before writing it to disk. Never retry a rejected room this round.
-                self._resolved_web_room = (sec_uid, candidate)
+                self._candidate_web_room = (sec_uid, candidate)
                 if not room and (diagnose or profile.decision is not LiveDecision.LIVE):
                     web_rid = candidate
                     read_room()
@@ -1329,7 +1326,11 @@ class DouyinClient:
         if conflict:
             logger.warning("抖音两路检测结果冲突，采用已核实的开播状态，下一轮复核")
         best["conflict"] = conflict
+        # Profile and disk values are routing hints. Only a bound page proves a URL.
+        if self._resolved_web_room[0] == sec_uid:
+            best["verified_web_rid"] = self._resolved_web_room[1]
         if any(item.result.get("discard_web_rid") for item in reliable):
+            best.pop("verified_web_rid", None)
             best.pop("web_rid", None)
             best["discard_web_rid"] = True
         best["source_diagnostics"] = diagnostics

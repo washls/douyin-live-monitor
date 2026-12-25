@@ -53,7 +53,8 @@ from .windows_integration import (
     IS_WINDOWS,
     WindowsInstanceGuard,
     get_autostart_snapshot,
-    is_autostart_enabled,
+    autostart_owner,
+    build_autostart_command,
     restore_autostart_value,
     set_autostart_enabled,
 )
@@ -1014,11 +1015,12 @@ class MonitorGui:
             state=tk.NORMAL if IS_WINDOWS else tk.DISABLED,
         )
         self.autostart_check.grid(row=9, column=4, columnspan=4, sticky="w")
-        ttk.Label(
+        self.autostart_hint = ttk.Label(
             parent,
             text="开机自启后，程序在托盘运行并监控所有已启用的主播。",
             style="Muted.TLabel",
-        ).grid(row=10, column=1, columnspan=7, sticky="w", pady=(gap, 0))
+        )
+        self.autostart_hint.grid(row=10, column=1, columnspan=7, sticky="w", pady=(gap, 0))
 
         actions = ttk.Frame(parent, style="Surface.TFrame")
         actions.grid(row=12, column=0, columnspan=8, sticky="ew")
@@ -1376,10 +1378,27 @@ class MonitorGui:
         close_action = self.config.get("close_action", "exit")
         self.close_action_var.set(CLOSE_ACTION_LABELS.get(close_action, "退出主程序"))
         if IS_WINDOWS:
-            try:
-                self.autostart_var.set(is_autostart_enabled(self.config_path))
-            except (OSError, ValueError):
-                self.autostart_var.set(False)
+            self._load_autostart()
+
+    def _load_autostart(self) -> None:
+        self._autostart_readable = False
+        self._autostart_enabled = False
+        self._autostart_snapshot = None
+        try:
+            snapshot = get_autostart_snapshot()
+            command = build_autostart_command(self.config_path)
+            self._autostart_snapshot = snapshot
+            self._autostart_enabled = bool(snapshot and snapshot[0] == command)
+            self._autostart_readable = True
+            self.autostart_check.configure(state=tk.NORMAL)
+            hint = ("已有其他配置开启自启，勾选并保存可确认切换。"
+                    if snapshot and not self._autostart_enabled else
+                    "开机自启后，程序在托盘运行并监控所有已启用的主播。")
+        except (OSError, ValueError):
+            self.autostart_check.configure(state=tk.DISABLED)
+            hint = "无法读取或设置开机自启，保存其他设置不会更改自启项。"
+        self.autostart_var.set(self._autostart_enabled)
+        self.autostart_hint.configure(text=hint)
 
     def _settings_values(self) -> Dict[str, Any]:
         return {
@@ -1417,22 +1436,29 @@ class MonitorGui:
                 and not self.tray_available
             ):
                 raise ValueError("任务栏托盘当前不可用，无法启用隐藏到托盘")
-            if (
-                apply_system_settings
-                and self.autostart_var.get()
-                and not self.tray_available
-            ):
-                raise ValueError("任务栏托盘当前不可用，无法启用静默开机自启")
-            if apply_system_settings:
-                previous_autostart = get_autostart_snapshot()
+            if (apply_system_settings and getattr(self, "_autostart_readable", False)
+                    and self.autostart_var.get() != self._autostart_enabled):
+                enable = self.autostart_var.get()
+                if enable and not self.tray_available:
+                    raise ValueError("任务栏托盘当前不可用，无法启用静默开机自启")
+                previous_autostart = self._autostart_snapshot
+                if enable and previous_autostart and not messagebox.askyesno(
+                    "切换开机自启配置",
+                    f"现有自启配置为 {autostart_owner(previous_autostart)}\n"
+                    f"改为当前配置 {self.config_path} 吗？",
+                    parent=self.root,
+                ):
+                    return False
+                written = set_autostart_enabled(enable, self.config_path, expected=previous_autostart)
                 registry_touched = True
-                set_autostart_enabled(self.autostart_var.get(), self.config_path)
             candidate.update(normalized)
             save_config_atomic(self.config_path, candidate)
         except (OSError, ValueError) as exc:
             rollback_error = ""
             if IS_WINDOWS and registry_touched:
                 try:
+                    if get_autostart_snapshot() != written:
+                        raise OSError("自启登记再次变化，已保留外部设置")
                     restore_autostart_value(previous_autostart)
                 except OSError as rollback_exc:
                     rollback_error = f"\n恢复 Windows 自启设置也失败: {rollback_exc}"
@@ -1443,6 +1469,8 @@ class MonitorGui:
                 )
             return False
         self.config = candidate
+        if registry_touched:
+            self._load_autostart()
         if show_success:
             if self.monitoring_ui_active:
                 messagebox.showinfo(
