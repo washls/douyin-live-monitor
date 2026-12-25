@@ -54,7 +54,9 @@ class MonitorService:
         service_notifier: Optional[Any] = None,
         enable_console_stop: bool = False,
         push_dispatcher: Optional[Any] = None,
+        quiet: bool = False,
     ):
+        self.quiet = quiet
         self.streamers = [dict(entry) for entry in streamers]
         self.worker_factory = worker_factory
         self.check_interval = int(check_interval)
@@ -88,6 +90,7 @@ class MonitorService:
         self._daily_reminder_date = ""
         self._daily_reminder_minutes_sent: set[int] = set()
         self._daily_reminder_future: Optional[Future] = None
+        self._daily_queued_slot: Optional[tuple[str, int]] = None
         self._notification_executor: Optional[ThreadPoolExecutor] = None
         self._preparing: Dict[str, Any] = {}
         self._preparation_futures: set[Future] = set()
@@ -571,22 +574,38 @@ class MonitorService:
         self._service_notifier = clone()
         return self._service_notifier
 
+    def _daily_slot(self) -> Optional[tuple[str, int]]:
+        if not self.enable_daily_intimacy_reminder or self._stop_event.is_set():
+            return None
+        now = datetime.now()
+        if now.hour == 23 and now.minute in (57, 58, 59):
+            return now.strftime("%Y-%m-%d"), now.minute
+        return None
+
+    def _daily_streamers(self) -> List[Dict[str, str]]:
+        """Read the current list under the service lock, including at dispatch time."""
+        return [
+            {
+                "id": key, "nickname": row["nickname"] or row["label"] or key,
+                "room_id": row["room_id"], "title": row["title"],
+                "platform": row["platform"], "live_url": row["live_url"],
+            }
+            for key, row in self._runtime.items()
+            if (key in self._workers and row["status"] == "live" and row["platform"] == "douyin"
+                and not row["stopped_by_user"] and not row["suspended"])
+        ]
+
     def _send_daily_intimacy_reminder(
-        self,
-        notifier: Any,
-        live_streamers: List[Dict[str, str]],
-        minute: int,
+        self, notifier: Any, today: str, minute: int,
     ) -> tuple[bool, bool]:
-        if self._stop_event.is_set():
-            return False, False
         with self._lock:
-            if self._stop_event.is_set() or minute in self._daily_reminder_minutes_sent:
+            if (self._daily_slot() != (today, minute) or self._daily_reminder_date != today
+                    or minute in self._daily_reminder_minutes_sent):
                 return False, False
-            live_streamers = [entry for entry in live_streamers
-                              if not self._runtime[entry["id"]]["stopped_by_user"]]
+            live_streamers = self._daily_streamers()
             if not live_streamers:
                 return False, False
-            # Commit the attempt immediately before dispatch, including explicit rejection.
+            # Rejection counts as an attempt. An expired queue entry does not.
             self._daily_reminder_minutes_sent.add(minute)
         logger.info(
             "[亲密度提醒] 23:%s 汇总 %s 位直播主播",
@@ -619,54 +638,33 @@ class MonitorService:
     def _check_daily_intimacy_reminder(self) -> None:
         """Send one reminder per minute containing every known live streamer."""
         self._collect_daily_reminder_result()
-        if not self.enable_daily_intimacy_reminder or not self._workers:
+        slot = self._daily_slot()
+        if not slot:
             return
-        if self._stop_event.is_set():
-            return
+        today, minute = slot
         if self._daily_reminder_future is not None:
-            return
-        now = datetime.now()
-        minute = now.minute
-        if now.hour != 23 or minute not in (57, 58, 59):
-            return
-        today = now.strftime("%Y-%m-%d")
-        if self._daily_reminder_date != today:
-            self._daily_reminder_date = today
-            self._daily_reminder_minutes_sent.clear()
-        if minute in self._daily_reminder_minutes_sent:
-            return
-
+            if self._daily_queued_slot == slot:
+                return
+            self._daily_reminder_future.cancel()
+            self._daily_reminder_future = None
         with self._lock:
-            live_streamers = [
-                {
-                    "id": streamer_id,
-                    "nickname": runtime["nickname"] or runtime["label"] or streamer_id,
-                    "room_id": runtime["room_id"],
-                    "title": runtime["title"],
-                    "platform": runtime["platform"],
-                    "live_url": runtime["live_url"],
-                }
-                for streamer_id, runtime in self._runtime.items()
-                if (streamer_id in self._workers and runtime["status"] == "live"
-                    and runtime["platform"] == "douyin")
-            ]
-        if not live_streamers:
-            return
-
+            if self._daily_reminder_date != today:
+                self._daily_reminder_date = today
+                self._daily_reminder_minutes_sent.clear()
+            if minute in self._daily_reminder_minutes_sent or not self._daily_streamers():
+                return
         notifier = self._get_service_notifier()
         if self.running and self._notification_executor is not None:
+            self._daily_queued_slot = slot
             self._daily_reminder_future = self._notification_executor.submit(
-                self._send_daily_intimacy_reminder,
-                notifier,
-                live_streamers,
-                minute,
+                self._send_daily_intimacy_reminder, notifier, today, minute,
             )
             self._daily_reminder_future.add_done_callback(
                 lambda _future: self._wake_event.set()
             )
             return
 
-        self._send_daily_intimacy_reminder(notifier, live_streamers, minute)
+        self._send_daily_intimacy_reminder(notifier, today, minute)
 
     def check_all_once(self) -> Dict[str, Dict[str, Any]]:
         """Prepare and check every valid streamer once."""
@@ -740,10 +738,11 @@ class MonitorService:
                 max_workers=1,
                 thread_name_prefix="monitor-notify",
             )
-            safe_print(
-                f"监控已启动，共 {len(worker_ids)} 个主播；"
-                "输入 q 后回车可终止并退出，也可按 Ctrl+C。"
-            )
+            if not self.quiet:
+                safe_print(
+                    f"监控已启动，共 {len(worker_ids)} 个主播；"
+                    "输入 q 后回车可终止并退出，也可按 Ctrl+C。"
+                )
             while self.running and not self._process_exit_request():
                 self._collect_finished()
                 if not self.running:
@@ -907,7 +906,7 @@ class MonitorService:
             line += f" | {title}"
         with streamer_log_context(streamer_id):
             logger.info(line)
-        if is_live or count % 10 == 1:
+        if not self.quiet and (is_live or count % 10 == 1):
             safe_print(line)
         self._emit("status", streamer_id, result=dict(result))
 
@@ -1122,7 +1121,8 @@ class MonitorService:
                 except (EOFError, KeyboardInterrupt):
                     return
                 if command in {"q", "quit", "exit", "stop", "退出"}:
-                    safe_print("正在停止全部监控任务...")
+                    if not self.quiet:
+                        safe_print("正在停止全部监控任务...")
                     self.stop()
                     return
                 if command:

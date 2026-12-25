@@ -559,7 +559,7 @@ def test_silent_start_with_no_enabled_streamers_does_not_show_dialog(monkeypatch
 
     assert app._start_monitoring(silent=True) is False
 
-    app._save_startup_drafts.assert_called_once_with()
+    app._save_startup_drafts.assert_not_called()
     app._set_global_status.assert_called_once_with("stopped", "没有已启用的主播")
     warning.assert_not_called()
 
@@ -796,3 +796,21 @@ def test_restore_draws_canvas_before_children_then_reveals_window_once():
     app.root.attributes.assert_called_once_with("-alpha", 0.9)
     assert app._window_paint_job is None
     assert app._window_paint_alpha is None
+
+
+def test_gui_warns_when_log_cannot_be_created_and_still_opens(monkeypatch, tmp_path):
+    root = Mock()
+    app = Mock()
+    monkeypatch.setattr(gui_app.tk, "Tk", lambda: root)
+    monkeypatch.setattr(gui_app, "enable_windows_high_dpi", lambda: None)
+    monkeypatch.setattr(gui_app, "MonitorGui", Mock(return_value=app))
+    monkeypatch.setattr(monitor, "setup_logging", lambda **kw: None)
+    monkeypatch.setattr(monitor, "log_file_unavailable", lambda: True)
+    warning = Mock()
+    monkeypatch.setattr(gui_app.messagebox, "showwarning", warning)
+    gui_app.run_gui(tmp_path / "config.json")
+    warning.assert_called_once()
+    assert "日志" in warning.call_args.args[0]
+    root.deiconify.assert_called_once()
+    root.mainloop.assert_called_once()
+    app.shutdown_after_mainloop.assert_called_once()

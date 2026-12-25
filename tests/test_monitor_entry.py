@@ -209,3 +209,53 @@ def test_signal_callback_does_not_log_or_stop_under_scheduler_lock(monkeypatch, 
     monitor.main()
     service.close.assert_called_once()
     guard.close.assert_called_once()
+
+
+@pytest.mark.parametrize("flag", ["--version", "--help"])
+def test_meta_flags_do_not_open_log(monkeypatch, flag):
+    monkeypatch.setattr(sys, "argv", ["monitor.py", flag])
+    monkeypatch.setattr(monitor, "setup_logging", Mock(side_effect=AssertionError("log opened")))
+    with pytest.raises(SystemExit) as result:
+        monitor.main()
+    assert result.value.code == 0
+
+
+def test_logging_failure_shows_warning_and_keeps_output(monkeypatch, capsys):
+    import logging
+
+    root = logging.getLogger()
+    monkeypatch.setattr(root, "handlers", [])
+    monkeypatch.setattr(root, "level", logging.WARNING)
+    monkeypatch.setattr(monitor, "RotatingFileHandler", Mock(side_effect=PermissionError()))
+    try:
+        monitor.setup_logging()
+        logging.getLogger("douyin_monitor").error("still visible")
+        output = capsys.readouterr().out
+        assert "日志" in output and "still visible" in output
+    finally:
+        for handler in root.handlers:
+            handler.close()
+
+
+def test_quiet_once_keeps_exit_code_and_suppresses_status(monkeypatch, capsys):
+    prepare_cli(monkeypatch, ["--quiet", "--once"])
+    service = Mock()
+    service.check_all_once.return_value = {"one": {"is_live": True}}
+    monkeypatch.setattr(windows_integration.WindowsInstanceGuard, "acquire_monitor", Mock(return_value=Mock()))
+    monkeypatch.setattr(application, "create_monitor_service", lambda *a, **kw: service)
+    monitor.main()
+    assert capsys.readouterr().out == ""
+
+
+def test_unwritable_configuration_reports_failure_and_releases_instance(monkeypatch):
+    prepare_cli(monkeypatch, ["--once"])
+    guard = Mock()
+    monkeypatch.setattr(windows_integration.WindowsInstanceGuard, "acquire_monitor", lambda: guard)
+    monkeypatch.setattr(monitor, "load_config", Mock(side_effect=PermissionError("read-only")))
+    factory = Mock()
+    monkeypatch.setattr(application, "create_monitor_service", factory)
+    with pytest.raises(SystemExit) as result:
+        monitor.main()
+    assert result.value.code == 2
+    guard.close.assert_called_once()
+    factory.assert_not_called()

@@ -620,3 +620,22 @@ def test_bilibili_preparation_carries_metadata_cooldown(monkeypatch, once):
         assert len(session.calls) == 2
     finally:
         service.close()
+
+
+@pytest.mark.parametrize("field", ["profileInfo", "liveData"])
+def test_huya_invalid_shape_is_retryable_for_resolve_and_check(monkeypatch, field):
+    adapter = clients.create_platform_client("huya")
+    url = "https://www.huya.com/101"
+    good = {"realLiveStatus": "ON", "profileInfo": {"profileRoom": 101, "nick": "test"}}
+    bad = {**good, field: ["unexpected"]}
+    monkeypatch.setattr(adapter, "_json", lambda *a: {"data": bad})
+    try:
+        with pytest.raises(clients.PlatformAccessError) as err:
+            adapter.resolve(url)
+        assert err.value.error_kind == "parse"
+        assert adapter.check(url)["error_kind"] == "parse"
+        monkeypatch.setattr(adapter, "_json", lambda *a: {"data": good})
+        assert adapter.resolve(url)["target_id"] == "101"
+        assert adapter.check(url)["status"] == "live"
+    finally:
+        adapter.close()

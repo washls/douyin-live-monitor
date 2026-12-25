@@ -34,6 +34,7 @@ from .project_info import PROJECT_REPOSITORY_URL, PROJECT_SOURCE_NOTICE
 from .channel_editor import configure_channel_editor
 from .push_config import (
     CHANNEL_TYPES,
+    channel_issues,
     has_push_targets,
     normalize_channel,
     normalize_push_config,
@@ -320,6 +321,7 @@ class MonitorGui:
         self.stopping = False
         self.selected_streamer_id = ""
         self.runtime_by_id: Dict[str, Dict[str, Any]] = {}
+        self._retired_log_ids: set[str] = set()
         self.streamer_logs = StreamerLogStore(max_lines=MAX_STREAMER_LOG_LINES)
         self.streamer_log_queue: queue.Queue[Dict[str, Any]] = queue.Queue(
             maxsize=MAX_PENDING_LOG_EVENTS
@@ -1341,17 +1343,21 @@ class MonitorGui:
         self.push_test_result_var.set("推送设置已保存。")
         return True
 
-    def _save_startup_drafts(self) -> bool:
+    def _startup_candidate(self) -> Dict[str, Any]:
+        values = self._settings_values()
+        values["close_action"] = self.config.get("close_action", "exit")
+        settings = validate_gui_settings(values)
+        for key in ("push_url", "sendkey", "push_uid"):
+            settings.pop(key, None)
+        candidate = deepcopy(self.config)  # Preserve ConfigSnapshot.revision through the modal dialog.
+        candidate.update(settings)
+        candidate.update(normalize_push_config(self._push_values()))
+        return candidate
+
+    def _save_startup_drafts(self, candidate: Optional[Dict[str, Any]] = None) -> bool:
         try:
-            values = self._settings_values()
-            values["close_action"] = self.config.get("close_action", "exit")
-            settings = validate_gui_settings(values)
-            for key in ("push_url", "sendkey", "push_uid"):
-                settings.pop(key, None)
-            push = normalize_push_config(self._push_values())
-            candidate = deepcopy(self.config)
-            candidate.update(settings)
-            candidate.update(push)
+            if candidate is None:
+                candidate = self._startup_candidate()
             save_config_atomic(self.config_path, candidate)
         except (OSError, ValueError) as exc:
             messagebox.showerror("无法开始监控", str(exc), parent=self.root)
@@ -1671,11 +1677,8 @@ class MonitorGui:
             window, style="Surface.TFrame", padding=self._px(16)
         )
         content.pack(fill=tk.BOTH, expand=True)
-        ttk.Label(
-            content,
-            text=name,
-            style="Section.TLabel",
-        ).pack(anchor="w")
+        heading = ttk.Label(content, text=name, style="Section.TLabel")
+        heading.pack(anchor="w")
         ttk.Label(
             content,
             text=f"{platform} · 本次监控日志",
@@ -1695,6 +1698,7 @@ class MonitorGui:
         text.pack(fill=tk.BOTH, expand=True)
         self.streamer_log_windows[streamer_id] = {
             "window": window,
+            "heading": heading,
             "text": text,
             "has_logs": False,
         }
@@ -1835,8 +1839,17 @@ class MonitorGui:
         self.streamer_platform_var.set(label)
         self.streamer_platform_label.configure(foreground=color)
 
+    def _retire_streamer_data(self, streamer_id: str) -> None:
+        self._retired_log_ids.add(streamer_id)
+        self.streamer_logs.discard(streamer_id)
+        self.runtime_by_id.pop(streamer_id, None)
+        previous = self.streamer_log_windows.pop(streamer_id, None)
+        if previous and previous["window"].winfo_exists():
+            previous["window"].destroy()
+
     def _save_streamer(self) -> None:
         try:
+            previous = next((item for item in self.entries if item["id"] == self.selected_streamer_id), None)
             candidate = deepcopy(self.config)
             url = validate_platform_url(self.streamer_url_var.get())
             if self.selected_streamer_id:
@@ -1854,6 +1867,11 @@ class MonitorGui:
                     label=self.streamer_label_var.get(),
                 )
                 entry["enabled"] = self.streamer_enabled_var.get()
+            replaced = bool(previous and previous["url"] != entry["url"])
+            if replaced and not messagebox.askyesno(
+                "更换监听目标", "保存新链接后将清除这位主播的运行记录，确定更换吗？", parent=self.root
+            ):
+                return
             save_config_atomic(self.config_path, candidate)
         except (OSError, ValueError) as exc:
             messagebox.showerror("无法保存主播", str(exc), parent=self.root)
@@ -1861,6 +1879,15 @@ class MonitorGui:
         self.config = candidate
         self.entries = list(self.config["streamers"])
         self.selected_streamer_id = entry["id"]
+        if replaced:
+            self._retire_streamer_data(entry["id"])
+        elif previous and previous["label"] != entry["label"]:
+            log = self.streamer_log_windows.get(entry["id"])
+            if log and log["window"].winfo_exists():
+                name = compact_ui_text(entry["label"] or "未命名主播", 80)
+                platform = gui_platform_name(entry["platform"])
+                log["window"].title(f"{platform} · {name} · 实时运行日志")
+                log["heading"].configure(text=name)
         self.streamer_id_var.set(entry["id"])
         self.overview.clear_filter()
         self._refresh_streamer_views()
@@ -1892,7 +1919,7 @@ class MonitorGui:
             return
         self.config = candidate
         self.entries = list(self.config["streamers"])
-        self.runtime_by_id.pop(entry["id"], None)
+        self._retire_streamer_data(entry["id"])
         self.selected_streamer_id = ""
         self._new_streamer()
         self._refresh_streamer_views()
@@ -1906,10 +1933,7 @@ class MonitorGui:
             return False
         if getattr(self, "monitoring_ui_active", False) or (self.service_thread and self.service_thread.is_alive()):
             return False
-        if not self._save_startup_drafts():
-            return False
-        self.entries = list(self.config.get("streamers", []))
-        active_entries = enabled_streamers(self.entries)
+        active_entries = enabled_streamers(self.config.get("streamers", []))
         if not active_entries:
             if silent:
                 self._set_global_status("stopped", "没有已启用的主播")
@@ -1919,20 +1943,36 @@ class MonitorGui:
                     "无法开始监控", "请至少添加并启用一个主播。", parent=self.root
                 )
             return False
-        if not has_push_targets(self.config):
-            if not silent:
-                self._restore_window()
+        if getattr(self, "_confirming_start", False) or getattr(self, "exiting", False):
+            return False
+        try:
+            candidate = self._startup_candidate()
+        except (ValueError, OSError) as exc:
+            messagebox.showerror("无法开始监控", str(exc), parent=self.root)
+            return False
+        if not has_push_targets(candidate) and not silent:
+            self._restore_window()
+            issue = ("请补齐旧版 Server酱 UID 或填写完整推送地址。"
+                     if "missing_uid" in channel_issues(selected_channels(candidate)) else
+                     "当前推送范围没有接收渠道。")
+            self._confirming_start = True
+            try:
                 proceed = messagebox.askyesno(
-                    "尚未配置推送",
-                    "当前推送范围没有接收渠道。\n"
-                    "可以继续检测，但不会收到手机通知。\n\n仍然开始监控吗？",
+                    "尚未配置推送", f"{issue}\n可以继续检测，但不会收到手机通知。\n\n仍然开始监控吗？",
                     parent=self.root,
                 )
-                if not proceed:
-                    self.notebook.select(3)
-                    self.add_push_button.focus_set()
-                    return False
-
+            finally:
+                self._confirming_start = False
+            if self.exiting:
+                return False
+            if not proceed:
+                self.notebook.select(3)
+                self.add_push_button.focus_set()
+                return False
+        if not self._save_startup_drafts(candidate):
+            return False
+        self.entries = list(self.config["streamers"])
+        active_entries = enabled_streamers(self.entries)
         try:
             self.service = create_monitor_service(
                 self.config,
@@ -1941,11 +1981,12 @@ class MonitorGui:
                 debug=self.debug,
                 on_event=self.event_queue.put,
             )
-        except (TypeError, ValueError) as exc:
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
             if silent:
                 self._restore_window()
-            messagebox.showerror("无法开始监控", str(exc), parent=self.root)
+            messagebox.showerror("无法开始监控", f"设置已保存，但监控服务初始化失败。{exc}", parent=self.root)
             return False
+        self._retired_log_ids.clear()
         self.streamer_logs.clear()
         self._refresh_activity()
         self.streamer_log_queue = queue.Queue(maxsize=MAX_PENDING_LOG_EVENTS)
@@ -2090,7 +2131,9 @@ class MonitorGui:
             status = result.get("status") if isinstance(result, Mapping) else getattr(result, "status", "")
             status = getattr(status, "value", status)
             if channel_id:
-                text = labels.get(str(status), "发送失败")
+                code = result.get("error_code") if isinstance(result, Mapping) else getattr(result, "error_code", "")
+                issues = {"missing_uid": "请补齐 UID", "duplicate_destination": "重复地址，未提交"}
+                text = issues.get(code, labels.get(str(status), "发送失败"))
                 self.push_results[str(channel_id)] = text
                 if self.push_tree.exists(str(channel_id)):
                     self.push_tree.set(str(channel_id), "result", text)
@@ -2188,7 +2231,7 @@ class MonitorGui:
             self._request_exit(restore_before_prompt=True)
         elif event_type == "log":
             streamer_id = str(event.get("streamer_id") or "")
-            if streamer_id:
+            if streamer_id and streamer_id not in getattr(self, "_retired_log_ids", ()):
                 self._append_streamer_log(streamer_id, event.get("message", ""))
         elif event_type in {
             "prepared",
@@ -2357,6 +2400,8 @@ def run_gui(
         messagebox.showerror("无法启动程序", str(exc), parent=root)
         root.destroy()
         return
+    if monitor.log_file_unavailable():
+        messagebox.showwarning("无法写入日志文件", "监控可以继续运行，日志仅在本次运行中可见。", parent=root)
     app.show_window()
     if not autostart:
         root.deiconify()

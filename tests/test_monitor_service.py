@@ -825,7 +825,7 @@ def test_queued_daily_and_startup_notifications_honor_stop(monkeypatch):
     service = MonitorService([entry], FakeWorker, startup_notify=True, service_notifier=notifier)
     service.prepare_all()
     service.stop_streamer("one")
-    assert service._send_daily_intimacy_reminder(notifier, [{"id": "one"}], 57) == (False, False)
+    assert service._send_daily_intimacy_reminder(notifier, "2026-01-01", 57) == (False, False)
     service._send_startup_notification()
     assert not notifier.messages and not notifier.daily_messages
     service.close()
@@ -988,3 +988,45 @@ def test_exit_intent_interrupts_single_check_and_long_wait(monkeypatch, once):
         service.close()
         thread.join(3)
     assert [event["type"] for event in events].count("stopped") == 1
+
+
+@pytest.mark.parametrize("change", ["new_minute", "new_date", "offline", "disabled", "stop", "subset"])
+def test_daily_revalidates_date_minute_and_current_list_on_dispatch(monkeypatch, change):
+    from datetime import datetime
+
+    clock = Mock()
+    now = datetime(2026, 12, 1, 23, 57)
+    clock.now.return_value = now
+    monkeypatch.setattr("douyin_monitor.monitor_service.datetime", clock)
+    notifier = FakeNotifier()
+    service = MonitorService([streamer("a"), streamer("b")], FakeWorker, service_notifier=notifier)
+    service.prepare_all()
+    for key in ("a", "b"):
+        service._record_success(key, {"is_live": True, "nickname": key})
+    executor = Mock()
+    service.running = True
+    service._notification_executor = executor
+    service._check_daily_intimacy_reminder()
+    task, *args = executor.submit.call_args.args
+    if change == "new_minute":
+        clock.now.return_value = now.replace(minute=58)
+    elif change == "new_date":
+        clock.now.return_value = now.replace(day=2)
+    elif change == "disabled":
+        service.enable_daily_intimacy_reminder = False
+    elif change == "stop":
+        service.stop()
+    else:
+        service._record_success("a", {"is_live": False})
+        service._record_success("b", {"is_live": change == "subset", "nickname": "updated"})
+    task(*args)
+    if change == "subset":
+        assert [s["nickname"] for s in notifier.daily_messages[0][0]] == ["updated"]
+    else:
+        assert not notifier.daily_messages and not service._daily_reminder_minutes_sent
+    service._daily_reminder_future = service._notification_executor = None
+    if change in ("new_minute", "new_date"):
+        service._check_daily_intimacy_reminder()
+        assert len(notifier.daily_messages) == 1
+        assert notifier.daily_messages[0][1] == clock.now().minute
+    service.close()

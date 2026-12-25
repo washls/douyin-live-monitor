@@ -1185,3 +1185,102 @@ def test_autostart_takeover_and_conflict_from_real_button(app, monkeypatch, deci
     else:
         assert win.get_autostart_snapshot() == (external if decision == "conflict" else other)
     assert (app.config_path.read_bytes() != before) == (decision in {"accept", "unreadable"})
+
+
+@pytest.mark.parametrize("outcome", [
+    "cancel", "no_streamer", "conflict", "deleted", "invalid", "write_failure",
+    "with_push", "confirmed", "service_failure",
+])
+def test_start_entry_is_transactional_for_both_drafts(app, monkeypatch, outcome):
+    if outcome != "no_streamer":
+        gui_app.add_streamer(app.config, "https://www.douyin.com/user/alice", "A")
+        save_config_atomic(app.config_path, app.config)
+    original_bytes = app.config_path.read_bytes()
+    original = deepcopy(app.config)
+    app.check_interval_var.set("0" if outcome == "invalid" else "45")
+    if outcome != "with_push":
+        app.push_channels.clear()
+        app.push_selected_ids.clear()
+    drafts = deepcopy(app._push_values())
+    save = Mock(wraps=save_config_atomic)
+    if outcome == "write_failure":
+        save.side_effect = PermissionError("disk full")
+    monkeypatch.setattr(gui_app, "save_config_atomic", save)
+    registry = Mock(side_effect=AssertionError("registry forbidden"))
+    monkeypatch.setattr(gui_app, "set_autostart_enabled", registry)
+    monkeypatch.setattr(gui_app, "get_autostart_snapshot", registry)
+    service = Mock()
+    service.run.return_value = True
+    factory = Mock(return_value=service)
+    if outcome == "service_failure":
+        factory.side_effect = ValueError("init error")
+    monkeypatch.setattr(gui_app, "create_monitor_service", factory)
+
+    def confirm(*a, **kw):
+        assert app.config == original
+        assert app.config_path.read_bytes() == original_bytes
+        if outcome == "conflict":
+            app.config_path.write_bytes(b'{"changed": true}')
+        elif outcome == "deleted":
+            app.config_path.unlink()
+        return outcome != "cancel"
+
+    ask = Mock(side_effect=confirm)
+    monkeypatch.setattr(gui_app.messagebox, "askyesno", ask)
+    started = outcome in {"with_push", "confirmed"}
+    assert app._start_monitoring(silent=outcome == "no_streamer") is started
+    assert factory.call_count == (started or outcome == "service_failure")
+    assert save.call_count == (outcome not in {"cancel", "no_streamer", "invalid"})
+    assert ask.call_count == (outcome not in {"with_push", "no_streamer", "invalid"})
+    registry.assert_not_called()
+    if started:
+        app.service_thread.join(2)
+        service.run.assert_called_once()
+    if started or outcome == "service_failure":
+        assert app.config["check_interval"] == 45
+        assert json.loads(app.config_path.read_bytes()) == app.config
+        if outcome == "service_failure":
+            assert "已保存" in str(gui_app.messagebox.showerror.call_args)
+    else:
+        assert app.config == original and app.config.revision == original.revision
+        assert app._push_values() == drafts
+        assert app.check_interval_var.get() == ("0" if outcome == "invalid" else "45")
+        if outcome == "deleted":
+            assert not app.config_path.exists()
+        elif outcome == "conflict":
+            assert app.config_path.read_bytes() == b'{"changed": true}'
+        else:
+            assert app.config_path.read_bytes() == original_bytes
+
+
+@pytest.mark.parametrize("change", ["different", "label", "failed", "cancel"])
+def test_edit_same_local_id_keeps_only_relevant_log_history(app, monkeypatch, change):
+    first = gui_app.add_streamer(app.config, "https://www.douyin.com/user/alice", "A")
+    other = gui_app.add_streamer(app.config, "https://www.douyin.com/user/other", "C")
+    save_config_atomic(app.config_path, app.config)
+    app.entries = list(app.config["streamers"])
+    key = app.selected_streamer_id = first["id"]
+    app._refresh_streamer_views()
+    app.runtime_by_id[key] = {"nickname": "A", "status": "error"}
+    app._append_streamer_log(key, "old")
+    app._append_streamer_log(other["id"], "other")
+    app._show_streamer_log(key)
+    window = app.streamer_log_windows[key]["window"]
+    for target in [key, other["id"]]:
+        app._enqueue_streamer_log_event({"type": "log", "streamer_id": target, "message": "late"})
+    app.streamer_label_var.set("新名称")
+    app.streamer_url_var.set(first["url"] if change == "label" else "https://www.douyin.com/user/bob")
+    if change == "failed":
+        monkeypatch.setattr(gui_app, "save_config_atomic", Mock(side_effect=PermissionError))
+    monkeypatch.setattr(gui_app.messagebox, "askyesno", Mock(return_value=change != "cancel"))
+    app._save_streamer()
+    app._drain_events()
+    assert app.streamer_logs.get(other["id"]) == ["other", "late"]
+    if change == "different":
+        assert not app.streamer_logs.get(key) and key not in app.runtime_by_id
+        assert not window.winfo_exists() and key not in app.streamer_log_windows
+    else:
+        assert app.streamer_logs.get(key) == ["old", "late"] and window.winfo_exists()
+        assert app.entries[0]["url"] == first["url"]
+        if change == "label":
+            assert "新名称" in window.title()

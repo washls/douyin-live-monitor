@@ -13,11 +13,13 @@ from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
 from typing import Optional, Dict, Any
-from urllib.parse import unquote, urljoin, urlparse, parse_qs
+from urllib.parse import unquote, urljoin, urlparse
 
 import requests
 from requests.adapters import HTTPAdapter
-from .douyin_evidence import api_success, read_user, room_identity, room_number, room_state
+from .douyin_evidence import (
+    api_success, first_room_number, profile_identity, read_user, room_identity, room_number, room_state,
+)
 from .room_cache import RoomCache
 from .monitor_errors import ProfileAccessError, ProfileDNSError, ProfileLinkError, failure_reason
 
@@ -27,7 +29,6 @@ logger = logging.getLogger(__name__)
 
 _RE_ROOM_ID_REFLOW = re.compile(r'/reflow/(\d+)')
 _RE_ROOM_ID_LIVE = re.compile(r'live\.douyin\.com/(\d+)')
-_RE_SEC_UID = re.compile(r'/user/([A-Za-z0-9_-]+)')
 _RE_TTWID = re.compile(r'ttwid=([^;]+)')
 
 _RE_RENDER_DATA = re.compile(
@@ -539,7 +540,7 @@ class DouyinClient:
         cached_url = self._resolved_url_cache.get(short_url)
         if cached_url:
             self.extract_sec_uid(cached_url)
-            room_match = _RE_ROOM_ID_REFLOW.search(cached_url)
+            room_match = _RE_ROOM_ID_REFLOW.search(urlparse(cached_url).path)
             if room_match:
                 self._cached_room_id = room_match.group(1)
             if "iesdouyin.com/share/user/" in cached_url:
@@ -592,7 +593,7 @@ class DouyinClient:
             if "webcast.amemv.com" in final_url or "webcast" in final_url:
                 logger.info("检测到直播分享链接!")
                 # Extract room_id from /reflow/{room_id}
-                room_match = _RE_ROOM_ID_REFLOW.search(final_url)
+                room_match = _RE_ROOM_ID_REFLOW.search(urlparse(final_url).path)
                 if room_match:
                     self._cached_room_id = room_match.group(1)
                     logger.debug("已提取内部场次号")
@@ -719,20 +720,7 @@ class DouyinClient:
                 "url": f"https://www.douyin.com/user/{sec_uid}"}
 
     def extract_sec_uid(self, url: str) -> str:
-        """Extract sec_uid from a Douyin profile URL.
-
-        Parses the URL path and query parameters for user identifiers
-        like sec_uid and sec_user_id.
-        """
-        match = _RE_SEC_UID.search(url)
-        if match:
-            return match.group(1)
-        query = parse_qs(urlparse(url).query)
-        for key in ("sec_user_id", "sec_uid"):
-            values = query.get(key, [])
-            if len(values) == 1 and re.fullmatch(r"[A-Za-z0-9_-]{1,256}", values[0]):
-                return values[0]
-        return ""
+        return profile_identity(url)
 
     def check_live_by_html(self, sec_uid: str) -> Dict[str, Any]:
         """Read the requested profile's structured live state."""
@@ -944,7 +932,7 @@ class DouyinClient:
                 return result
             if isinstance(anchor, dict):
                 result["nickname"] = str(anchor.get("nickname") or "")
-            result["room_id"] = room_number(room.get("id_str") or room.get("id") or info.get("roomId"))
+            result["room_id"] = first_room_number(room.get("id_str"), room.get("id"), info.get("roomId"))
             result["title"] = str(room.get("title") or "")
             result["status_fields"] = ["room.status"] if "status" in room else []
             state = room_state(room.get("status"))

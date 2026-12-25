@@ -115,5 +115,8 @@ class StreamerLogStore:
     def count(self, streamer_id: str) -> int:
         return len(self._logs.get(str(streamer_id), ()))
 
+    def discard(self, streamer_id: str) -> None:
+        self._logs.pop(str(streamer_id), None)
+
     def clear(self) -> None:
         self._logs.clear()

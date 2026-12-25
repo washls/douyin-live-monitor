@@ -402,3 +402,46 @@ def test_closed_console_does_not_swallow_live_or_end(monkeypatch):
     assert worker.state.status == "offline"
     notifier.send_live_notification.assert_called_once()
     notifier.send_stream_end_notification.assert_called_once()
+
+
+def test_legacy_run_has_one_daily_owner_and_observes_external_stop(monkeypatch):
+    from douyin_monitor import monitor_service
+
+    class TestClient:
+        def resolve(self, url):
+            return {"target_id": "alice", "url": url}
+
+        def check(self, url):
+            return {"is_live": True, "nickname": "alice"}
+
+    sent = threading.Event()
+    notifier = Mock()
+    notifier.clone.return_value.send_daily_intimacy_reminder_for_streamers.side_effect = (
+        lambda **kwargs: sent.set() or True
+    )
+    worker = DouyinLiveMonitor({}, "https://www.douyin.com/user/alice", client=TestClient(), notifier=notifier)
+    clock = Mock()
+    clock.now.return_value = datetime(2026, 11, 21, 23, 57, 1)
+    monkeypatch.setattr(monitor_service, "datetime", clock)
+    monkeypatch.setattr("monitor.datetime", clock)
+    services = []
+    original = monitor_service.MonitorService.run
+
+    def run(service):
+        services.append(service)
+        return original(service)
+
+    monkeypatch.setattr(monitor_service.MonitorService, "run", run)
+    thread = threading.Thread(target=worker.run)
+    thread.start()
+    try:
+        assert sent.wait(3)
+        worker.stop()
+        thread.join(1)
+        notifier.send_daily_intimacy_reminder.assert_not_called()
+        notifier.clone.return_value.send_daily_intimacy_reminder_for_streamers.assert_called_once()
+        assert not thread.is_alive()
+    finally:
+        if services:
+            services[0].stop()
+        thread.join(3)

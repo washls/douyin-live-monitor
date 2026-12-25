@@ -32,8 +32,10 @@ from douyin_monitor.monitor_state import MonitorState
 from douyin_monitor.monitor_types import StreamerStatus, WorkerPreparation
 from douyin_monitor.monitor_errors import ProfileLinkError, retry_delay
 from douyin_monitor.notifier import MultiChannelNotifier, ServerChanNotifier
-from douyin_monitor.push_config import CHANNEL_TYPES, has_push_targets, normalize_push_config
-from douyin_monitor.serverchan import input_config, needs_legacy_uid
+from douyin_monitor.push_config import (
+    CHANNEL_TYPES, channel_issues, has_push_targets, normalize_push_config, selected_channels,
+)
+from douyin_monitor.serverchan import input_config, needs_legacy_uid, parse_target
 from douyin_monitor.streamer_config import (
     ConfigSnapshot,
     add_streamer,
@@ -80,6 +82,18 @@ def _configure_console_output(stream) -> None:
         pass
 
 
+class _ConsoleHandler(logging.StreamHandler):
+    def handleError(self, record) -> None:
+        # The file and GUI handlers still receive records after stdout closes.
+        if not isinstance(sys.exc_info()[1], (OSError, ValueError)):
+            super().handleError(record)
+
+
+def log_file_unavailable() -> bool:
+    return any(getattr(handler, "_monitor_file_error", False)
+               for handler in logging.getLogger().handlers)
+
+
 def setup_logging(verbose: bool = False) -> logging.Logger:
     """Configure dual-output logging.
 
@@ -99,7 +113,7 @@ def setup_logging(verbose: bool = False) -> logging.Logger:
     console = None
     if sys.stdout is not None:
         _configure_console_output(sys.stdout)
-        console = logging.StreamHandler(sys.stdout)
+        console = _ConsoleHandler(sys.stdout)
         console.setLevel(logging.DEBUG if verbose else logging.WARNING)
         console.setFormatter(
             RedactingFormatter(
@@ -111,23 +125,28 @@ def setup_logging(verbose: bool = False) -> logging.Logger:
     # --- file handler --------------------------------------------------
     # Keep verbose diagnostics available without allowing monitor.log to grow
     # indefinitely during long-running monitoring.
-    file_handler = RotatingFileHandler(
-        str(LOG_FILE),
-        maxBytes=2 * 1024 * 1024,
-        backupCount=2,
-        encoding="utf-8",
-    )
-    file_handler.setLevel(logging.DEBUG)
-    file_handler.setFormatter(
-        RedactingFormatter(
-            "%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-            datefmt="%Y-%m-%d %H:%M:%S",
-        )
-    )
-
     if console is not None:
         root.addHandler(console)
-    root.addHandler(file_handler)
+    try:
+        file_handler = RotatingFileHandler(
+            str(LOG_FILE), maxBytes=2 * 1024 * 1024, backupCount=2, encoding="utf-8",
+        )
+    except OSError:
+        # Frozen GUI applications may have no stdout. Keep the in-memory log path.
+        if console is None:
+            console = logging.NullHandler()
+            root.addHandler(console)
+        console._monitor_file_error = True
+        logger.warning("无法写入日志文件，将继续使用控制台或窗口日志。")
+    else:
+        file_handler.setLevel(logging.DEBUG)
+        file_handler.setFormatter(
+            RedactingFormatter(
+                "%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+                datefmt="%Y-%m-%d %H:%M:%S",
+            )
+        )
+        root.addHandler(file_handler)
 
     # urllib3 DEBUG output includes full request URLs. Push URLs contain the
     # SendKey, so third-party connection logs must never be written verbatim.
@@ -198,7 +217,8 @@ def _create_notifier(config: Dict[str, Any]) -> ServerChanNotifier:
 def is_serverchan_configured(config: Dict[str, Any]) -> bool:
     """Check if Server酱 is properly configured."""
     try:
-        return any(item["type"] == "serverchan" for item in normalize_push_config(config)["channels"])
+        return any(item["type"] == "serverchan" and parse_target(**item["config"]).can_send
+                   for item in normalize_push_config(config, allow_conflicts=True)["channels"])
     except ValueError:
         return False
 
@@ -396,7 +416,9 @@ class DouyinLiveMonitor:
         notifier: Optional[ServerChanNotifier] = None,
         clock: Optional[Callable[[], float]] = None,
         platform: str = "",
+        quiet: bool = False,
     ):
+        self.quiet = quiet
         self.config = config
         self.target_url = target_url or config.get("target_url", "")
         self.check_interval = config.get("check_interval", 30)
@@ -478,6 +500,10 @@ class DouyinLiveMonitor:
                 status=StreamerStatus(self.state.status),
             )
 
+    def _print_status(self, line: str) -> None:
+        if not getattr(self, "quiet", False):
+            _safe_print(line)
+
     def _handle_live_detected(self, info: Dict[str, Any]) -> None:
         """Handle when streamer goes live (first detection)."""
         if not self.state.should_notify_first_live():
@@ -490,7 +516,7 @@ class DouyinLiveMonitor:
         line = f"🔴 {nickname} 开播! 房间 {room_id}"
         if title:
             line += f"  {title[:30]}"
-        _safe_print(line)
+        self._print_status(line)
         logger.info(f"[LIVE] 检测到开播! 博主: {nickname}, 房间: {room_id}")
 
         success = self.notifier.send_live_notification(
@@ -582,7 +608,7 @@ class DouyinLiveMonitor:
         room_id = info.get("room_id", "")
         title = info.get("title", "")
 
-        _safe_print(f"\n⏰ 每日亲密度提醒 (23:{minute}) - {nickname} 仍在直播!")
+        self._print_status(f"\n⏰ 每日亲密度提醒 (23:{minute}) - {nickname} 仍在直播!")
         logger.info(f"[亲密度提醒] 23:{minute} - {nickname} 亲密度即将刷新")
 
         success = self.notifier.send_daily_intimacy_reminder(
@@ -607,7 +633,7 @@ class DouyinLiveMonitor:
         nickname = self.state.streamer_nickname
         duration = self.state._format_duration()
 
-        _safe_print(f"⚫ {nickname} 已下播 (时长 {duration})")
+        self._print_status(f"⚫ {nickname} 已下播 (时长 {duration})")
         logger.info(f"[OFFLINE] 直播结束: {nickname}")
 
         self.notifier.send_stream_end_notification(
@@ -695,16 +721,26 @@ class DouyinLiveMonitor:
                 "enable_daily_intimacy_reminder", True
             ),
             service_notifier=self.notifier.clone(),
-            enable_console_stop=True,
+            enable_console_stop=True, quiet=getattr(self, "quiet", False),
         )
-        service.run()
+        self.daily_reminder_managed_externally = True
+        self._host_service = service
+        try:
+            if getattr(self, "_stop_event", None) and self._stop_event.is_set():
+                service.stop()
+            service.run()
+        finally:
+            self._host_service = None
 
     def stop(self) -> None:
         """Signal the monitor to stop."""
         self.running = False
         stop_event = getattr(self, "_stop_event", None)
-        if stop_event is not None:
+        if stop_event is not None and not stop_event.is_set():
             stop_event.set()
+            service = getattr(self, "_host_service", None)
+            if service is not None:
+                service.stop()
 
     def stop_and_wait(self) -> None:
         """Stop this worker and wait for its current check to leave side effects."""
@@ -878,7 +914,6 @@ def _diagnose_douyin(url: str, observe_minutes: int = 0) -> None:
 
 
 def main():
-    setup_logging()
     from douyin_monitor.application import (
         create_monitor_service,
         create_notifier,
@@ -979,6 +1014,7 @@ def main():
     )
 
     args = parser.parse_args()
+    setup_logging()
     for name in ("config", "test_channel", "add_streamer", "remove_streamer",
                  "enable_streamer", "disable_streamer", "diagnose_douyin"):
         value = getattr(args, name)
@@ -1045,6 +1081,8 @@ def main():
                 try:
                     success = notifier.verify_connection()
                     logger.info("%s", notifier.last_report.summary)
+                    if not args.quiet or not success:
+                        _safe_print(notifier.last_report.summary)
                 finally:
                     notifier.close()
                 if not success:
@@ -1064,8 +1102,10 @@ def main():
             logger.error(f"配置处理失败: {exc}")
             sys.exit(2)
 
+        if "missing_uid" in channel_issues(selected_channels(config)):
+            logger.warning("旧版 Server酱渠道缺少 UID，已跳过该目标。请补齐 UID 或使用完整推送地址。")
         if not has_push_targets(config):
-            logger.warning("当前不发送推送；可在 GUI 的推送设置页或配置文件中设置接收渠道")
+            logger.warning("当前不发送推送，可在推送设置页或配置文件中设置接收渠道")
 
         if not entries:
             if args.once or sys.stdin is None or not sys.stdin.isatty():
@@ -1095,6 +1135,7 @@ def main():
                 config_path=config_path,
                 debug=args.debug,
                 enable_console_stop=True,
+                quiet=args.quiet,
             )
         except (TypeError, ValueError) as exc:
             logger.error(f"监控参数无效: {exc}")
@@ -1115,7 +1156,8 @@ def main():
             if args.once:
                 logger.info("对全部已启用主播执行单次检测...")
                 results = service.check_all_once()
-                _print_once_results(active_entries, results)
+                if not args.quiet:
+                    _print_once_results(active_entries, results)
                 if len(results) != len(active_entries):
                     sys.exit(1)
             else:

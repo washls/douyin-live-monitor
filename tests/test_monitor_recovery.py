@@ -690,3 +690,29 @@ def test_seven_rounds_profile_candidate_owner_change_and_reopening(tmp_path, mon
                 assert "主播主页" in payloads[0]["body"]
     finally:
         service.close()
+
+
+def test_huya_bad_shape_recovers_in_continuous_mode_and_once_does_not_retry(monkeypatch):
+    from douyin_monitor.platform_clients import HuyaAdapter
+
+    bad = {"data": {"profileInfo": [1]}}
+    good = {"data": {"profileInfo": {"profileRoom": 101}, "realLiveStatus": "ON"}}
+    replies = Mock(side_effect=[bad, good, bad])
+    monkeypatch.setattr(HuyaAdapter, "_json", replies)
+    entry = {**platform_streamer("one", "huya"), "url": "https://www.huya.com/101"}
+
+    def create(entry):
+        return monitor.DouyinLiveMonitor({}, entry["url"], notifier=Mock())
+
+    service = MonitorService([entry], create, service_notifier=AlertNotifier())
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(service._prepare_worker, entry)
+        assert service._collect_preparation("one", future) == 10
+        assert service.snapshot()[0]["status"] == "retrying"
+        assert service._collect_preparation("one", pool.submit(service._prepare_worker, entry)) == 0
+        assert service.snapshot()[0]["status"] != "retrying"
+    service.close()
+    service = MonitorService([entry], create, service_notifier=AlertNotifier())
+    assert service.check_all_once() == {}
+    assert replies.call_count == 3
+    service.close()

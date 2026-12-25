@@ -57,7 +57,8 @@ def test_legacy_serverchan_migrates_once_with_a_stable_id_and_preserves_uid_only
     }
     assert normalize_push_config(normalized) == normalized
     assert legacy == {"sendkey": "example-key", "push_uid": ""}
-    assert has_push_targets(legacy)
+    assert not has_push_targets(legacy)
+    assert has_push_targets({**legacy, "push_uid": "example"})
 
 
 def test_url_legacy_migration_takes_precedence_over_separate_credentials():

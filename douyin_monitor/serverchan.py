@@ -26,6 +26,10 @@ class ServerChanTarget:
         return self.sendkey.startswith("scx-")
 
     @property
+    def can_send(self) -> bool:
+        return bool(self.uid and self.sendkey)
+
+    @property
     def url(self) -> str:
         if self.is_max:
             return f"https://{self.uid}.max.ft07.com/v1/send"

@@ -89,3 +89,15 @@ def test_redacting_formatter_protects_console_and_file_messages():
 
     assert secret not in rendered
     assert "<redacted>" in rendered
+
+
+def test_retiring_one_local_id_does_not_clear_other_logs():
+    from douyin_monitor.streamer_logging import StreamerLogStore
+
+    logs = StreamerLogStore()
+    logs.append("one", "old")
+    logs.append("two", "kept")
+    logs.discard("one")
+    logs.discard("one")
+    assert logs.get("one") == []
+    assert logs.get("two") == ["kept"]

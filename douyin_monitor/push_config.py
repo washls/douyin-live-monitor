@@ -274,10 +274,13 @@ def channel_issues(channels):
     """Keep invalid legacy entries editable and report them without submitting a POST."""
     destinations = set()
     for channel in channels:
+        if channel["type"] == "serverchan" and not parse_target(**channel["config"]).can_send:
+            yield "missing_uid"
+            continue
         destination = _destination(channel)
         yield "duplicate_destination" if destination in destinations else ""
         destinations.add(destination)
 
 
 def has_push_targets(mapping: Mapping[str, Any]) -> bool:
-    return bool(selected_channels(mapping))
+    return any(not error for error in channel_issues(selected_channels(mapping)))

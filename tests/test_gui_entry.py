@@ -45,6 +45,7 @@ def test_unified_entry_uses_gui_without_cli_flags(monkeypatch):
 
 
 def test_autostart_uses_hidden_gui_mode(monkeypatch, tmp_path):
+    monkeypatch.setattr(sys, "platform", "win32")
     launched = []
     guard = Mock()
     config_path = tmp_path / "config.json"
@@ -223,7 +224,7 @@ def test_windows_tray_dependencies_are_declared():
     requirements = (PROJECT_ROOT / "requirements.txt").read_text(encoding="utf-8")
 
     assert 'pystray==0.19.5; sys_platform == "win32"' in requirements
-    assert 'Pillow>=11.3.0; sys_platform == "win32"' in requirements
+    assert "Pillow>=11.3.0" in requirements.splitlines()
 
 
 def test_gui_module_guard_precedes_launch_with_config(monkeypatch, tmp_path):
@@ -234,3 +235,14 @@ def test_gui_module_guard_precedes_launch_with_config(monkeypatch, tmp_path):
     monkeypatch.setattr(monitor, "main", Mock(side_effect=AssertionError))
     gui_entry.main(force_gui=True)
     acquire.assert_called_once()
+
+
+def test_non_windows_autostart_is_rejected_before_gui_or_lock(monkeypatch, capsys):
+    import pytest
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(sys, "argv", ["gui_entry.py", "--autostart"])
+    monkeypatch.setattr(gui_entry.WindowsInstanceGuard, "acquire_gui", Mock(side_effect=AssertionError))
+    with pytest.raises(SystemExit) as result:
+        gui_entry.main()
+    assert result.value.code == 2 and "Windows" in capsys.readouterr().err

@@ -9,12 +9,13 @@ import socket
 import time
 from datetime import datetime
 from typing import Any, Optional
-from urllib.parse import parse_qs, urljoin, urlparse
+from urllib.parse import urljoin, urlparse
 
 import requests
 from requests.adapters import HTTPAdapter
 
 from .douyin_client import DouyinClient
+from .douyin_evidence import DOUYIN_HOSTS, profile_identity
 from .monitor_errors import ProfileLinkError, failure_reason
 
 
@@ -29,8 +30,7 @@ MIN_CHECK_INTERVALS = {
     "douyin": 1, "bilibili": 30, "huya": 30, "douyu": 30, "kuaishou": 60,
 }
 _INPUT_HOSTS = {
-    "douyin": {"douyin.com", "www.douyin.com", "v.douyin.com", "live.douyin.com",
-               "iesdouyin.com", "www.iesdouyin.com", "webcast.amemv.com"},
+    "douyin": DOUYIN_HOSTS,
     "bilibili": {"live.bilibili.com"},
     "huya": {"huya.com", "www.huya.com", "m.huya.com"},
     "douyu": {"douyu.com", "www.douyu.com", "m.douyu.com"},
@@ -115,9 +115,7 @@ def validate_platform_url(url: str, platform: Optional[str] = None) -> str:
         elif hostname == "webcast.amemv.com":
             valid = re.fullmatch(r"/douyin/webcast/reflow/\d+/?|/reflow/\d+/?", path)
         else:
-            valid = re.fullmatch(rf"/(?:share/)?user/{_IDENTIFIER}/?", path)
-            valid = valid or any(parse_qs(parsed.query).get(key)
-                                 for key in ("sec_uid", "sec_user_id"))
+            valid = bool(profile_identity(parsed.geturl()))
     elif detected == "bilibili":
         valid = re.fullmatch(r"/\d+/?", path) or re.fullmatch(r"/(?:blanc|h5)/\d+/?", path)
     elif detected in {"huya", "douyu"}:
@@ -200,20 +198,7 @@ class DouyinAdapter:
         return {"platform": self.platform, "target_id": sec_uid,
                 "nickname": "", "url": final_url}
 
-    @staticmethod
-    def _profile_sec_uid(url: str) -> str:
-        parsed = urlparse(url)
-        if parsed.hostname not in _INPUT_HOSTS["douyin"]:
-            return ""
-        match = re.fullmatch(rf"/(?:share/)?user/({_IDENTIFIER})/?", parsed.path)
-        if match:
-            return match[1]
-        query = parse_qs(parsed.query)
-        for key in ("sec_uid", "sec_user_id"):
-            values = query.get(key, [])
-            if len(values) == 1 and re.fullmatch(_IDENTIFIER, values[0]):
-                return values[0]
-        return ""
+    _profile_sec_uid = staticmethod(profile_identity)
 
     def check(self, target_url: str) -> dict[str, Any]:
         raw = self.client.check_live(target_url=target_url)
@@ -424,6 +409,9 @@ class HuyaAdapter(_PublicClient):
         data = payload.get("data")
         if not isinstance(data, dict) or not data:
             raise PlatformAccessError("无法读取虎牙房间信息", "parse")
+        for key in ("profileInfo", "liveData"):
+            if data.get(key) is not None and not isinstance(data[key], dict):
+                raise PlatformAccessError("虎牙房间字段格式发生变化", "parse")
         return data
 
     def resolve(self, url: str) -> dict[str, Any]:
@@ -439,7 +427,7 @@ class HuyaAdapter(_PublicClient):
         room_id = self._room_id(url, deadline)
         data = self._room(room_id, deadline)
         value = data.get("realLiveStatus")
-        if value not in {"ON", "OFF"}:
+        if value not in ("ON", "OFF"):
             raise PlatformAccessError("虎牙未返回明确直播状态", "parse")
         profile = data.get("profileInfo") or {}
         live = data.get("liveData") or {}

@@ -125,3 +125,28 @@ def test_shared_service_reports_partial_results_and_owns_pool(monkeypatch):
     finally:
         service.close()
         service.close()
+
+
+@pytest.mark.parametrize("mixed", [True, False])
+def test_legacy_key_without_uid_kept_but_never_posted_and_summary_is_safe(
+    monkeypatch, tmp_path, mixed, capsys
+):
+    from douyin_monitor.push_config import has_push_targets
+
+    config = {"channels": [{"id": "old", "type": "serverchan", "config": {"sendkey": "opaque-example"}}]}
+    if mixed:
+        config["channels"].append(push_config()["channels"][0])
+    assert has_push_targets(config) is mixed
+    path = tmp_path / "config.json"
+    original = json.dumps(config).encode()
+    path.write_bytes(original)
+    setup_cli(monkeypatch, path, "--test")
+    post = Mock(return_value=Mock(status_code=200))
+    monkeypatch.setattr("requests.post", post)
+    with pytest.raises(SystemExit) as result:
+        monitor.main()
+    assert result.value.code == 1 and path.read_bytes() == original
+    assert post.call_count == int(mixed)
+    text = capsys.readouterr().out
+    assert "UID" in text and ("1/2" if mixed else "0/1") in text
+    assert "opaque-example" not in text and "https://" not in text

@@ -153,8 +153,14 @@ class DeliveryReport:
             return "未选择推送渠道，本次不推送"
         rejected = sum(item.status == "rejected" for item in self.results)
         cancelled = sum(item.status == "cancelled" for item in self.results)
-        return (f"已受理 {self.accepted_count}/{len(self.results)}，"
-                f"失败 {rejected}，结果未知 {self.unknown_count}，取消 {cancelled}")
+        summary = (f"已受理 {self.accepted_count}/{len(self.results)}，"
+                   f"失败 {rejected}，结果未知 {self.unknown_count}，取消 {cancelled}")
+        issues = {item.error_code for item in self.results}
+        if "missing_uid" in issues:
+            summary += "。请补齐旧版 Server酱 UID"
+        if "duplicate_destination" in issues:
+            summary += "。已跳过重复推送地址，请修改渠道设置"
+        return summary
 
 
 class PushChannel:
@@ -249,6 +255,8 @@ class ServerChanChannel(PushChannel):
     def __init__(self, channel: Mapping[str, Any]):
         super().__init__(channel)
         self.target = parse_target(**self.config)
+        if not self.target.can_send:
+            self.configuration_error = "missing_uid"
         self.api_url = ""
         if self.target.is_max:
             self.required_status = 200

@@ -4,7 +4,7 @@
 
 ## 从源码运行
 
-需要 Python 3.9 或更高版本。
+需要 Python 3.9 或更高版本。图形界面需要带 Tk 的 Python 和图形桌面，可用 `python -m tkinter` 检查。安装项目依赖时会安装 Pillow。Linux 和 macOS 请使用前台窗口，`--autostart` 和托盘仅支持 Windows。
 
 ```bash
 git clone https://github.com/washls/douyin-live-monitor.git
@@ -53,6 +53,8 @@ python monitor.py --debug
 # 查看版本
 python monitor.py --version
 ```
+
+`--help` 和 `--version` 不读写日志。`--quiet` 隐藏常规监控状态。`--test` 与 `--test-channel` 默认输出脱敏汇总，要求有目标且全部被渠道受理才返回 0。范围为空或部分失败返回 1，渠道 ID 无效返回 2。测试不会保存配置。
 
 命令行持续监控时，输入 `q` 并回车或按 `Ctrl+C` 可以停止全部任务。指定主播停止功能目前在 GUI 中提供。
 

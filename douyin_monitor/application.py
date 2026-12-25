@@ -69,6 +69,7 @@ def create_monitor_worker(
     client: Optional[DouyinClient] = None,
     notifier: Optional[ServerChanNotifier] = None,
     clock: Optional[Callable[[], float]] = None,
+    quiet: bool = False,
 ):
     """Create one notification-state worker without importing a UI module."""
     from monitor import DouyinLiveMonitor
@@ -81,6 +82,7 @@ def create_monitor_worker(
         client=client,
         notifier=notifier,
         clock=clock,
+        quiet=quiet,
         platform=str(entry.get("platform") or ""),
     )
 
@@ -93,6 +95,7 @@ def create_monitor_service(
     on_event: Optional[EventCallback] = None,
     enable_console_stop: bool = False,
     config_path: Optional[Path] = None,
+    quiet: bool = False,
 ) -> MonitorService:
     """Assemble clients, notifiers, workers and the shared scheduler."""
     normalized = normalize_app_config(config)
@@ -110,6 +113,7 @@ def create_monitor_service(
             normalized,
             entry,
             debug=debug,
+            quiet=quiet,
             notifier=create_notifier(
                 normalized, dispatcher=dispatcher,
                 on_report=lambda delivery: report(str(entry["id"]), delivery),
@@ -140,6 +144,7 @@ def create_monitor_service(
             ),
             enable_console_stop=enable_console_stop,
             push_dispatcher=dispatcher,
+            quiet=quiet,
         )
     except Exception:
         dispatcher.close()

@@ -5,12 +5,47 @@ from __future__ import annotations
 import json
 import re
 from typing import Any, Dict, Optional
+from urllib.parse import parse_qs, urlparse
+
+
+DOUYIN_HOSTS = frozenset({
+    "douyin.com", "www.douyin.com", "v.douyin.com", "live.douyin.com",
+    "iesdouyin.com", "www.iesdouyin.com", "webcast.amemv.com",
+})
+
+
+def profile_identity(url: str) -> str:
+    """Parse only an account path and explicit, mutually consistent query fields."""
+    try:
+        parsed = urlparse(url)
+        if (parsed.scheme not in {"https", "http"} or parsed.hostname not in DOUYIN_HOSTS
+                or parsed.username is not None or parsed.params):
+            return ""
+        query = parse_qs(parsed.query, keep_blank_values=True)
+    except ValueError:
+        return ""
+    path = re.fullmatch(r"/(?:share/)?user/([A-Za-z0-9_-]{1,256})/?", parsed.path)
+    identities = [path[1]] if path else []
+    for key in ("sec_uid", "sec_user_id"):
+        for value in query.get(key, ()):
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", value):
+                return ""
+            identities.append(value)
+    return identities[0] if len(set(identities)) == 1 else ""
 
 
 def room_number(value: Any) -> str:
     """Keep only positive decimal identifiers, never bools or placeholders."""
     raw = str(value or "")
     return raw if re.fullmatch(r"[0-9]{1,32}", raw) and raw.strip("0") else ""
+
+
+def first_room_number(*values: Any) -> str:
+    for candidate in values:
+        number = room_number(candidate)
+        if number:
+            return number
+    return ""
 
 
 def api_success(data: Any, *, require_code: bool = False) -> bool:
@@ -88,13 +123,13 @@ def read_user(result: Dict[str, Any], user: Any, sec_uid: str, *,
         return
     result["nickname"] = str(user.get("nickname") or "")
     result["title"] = str(room.get("title") or room.get("room_title") or "")
-    result["room_id"] = room_number(
-        room.get("room_id") or room.get("id_str") or room.get("rid")
-        or user.get("room_id") or user.get("room_id_str")
+    result["room_id"] = first_room_number(
+        room.get("room_id"), room.get("id_str"), room.get("id"), room.get("rid"),
+        user.get("room_id"), user.get("room_id_str"),
     )
     owner = room.get("owner")
     owner_web = owner.get("web_rid") if isinstance(owner, dict) else None
-    web_rid = room_number(user.get("web_rid") or room.get("web_rid") or owner_web)
+    web_rid = first_room_number(user.get("web_rid"), room.get("web_rid"), owner_web)
     if web_rid:
         result["web_rid"] = web_rid
     result["status_fields"] = [k for k in ("live_status", "is_living", "living", "on_live") if k in user]

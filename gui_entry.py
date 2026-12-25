@@ -210,6 +210,8 @@ def main(*, force_gui: bool = False) -> None:
         parser.add_argument("--debug", action="store_true")
         parser.add_argument("--autostart", action="store_true")
         args, unknown = parser.parse_known_args()
+        if args.autostart and sys.platform != "win32":
+            parser.error("--autostart 仅支持 Windows，请使用 --gui 启动前台窗口")
         if not args.config.strip():
             _prepare_frozen_cli_console()
             parser.error("--config 的值不能为空")

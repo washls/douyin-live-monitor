@@ -1124,3 +1124,38 @@ def test_conflicting_inner_room_identity_is_rejected_on_resolution_and_poll(monk
         assert not client.room_cache.lookup("alice")
     finally:
         client.close()
+
+
+@pytest.mark.parametrize("target,expected", [
+    ("https://www.douyin.com/user/alice?next=/user/bob", "alice"),
+    ("https://www.douyin.com/?next=/user/bob&sec_user_id=alice", "alice"),
+    ("https://www.douyin.com/?next=/user/bob", ""),
+    ("https://www.douyin.com/user/alice?sec_uid=bob", ""),
+    ("https://www.douyin.com/?sec_uid=alice&sec_user_id=bob", ""),
+    ("https://www.douyin.com/?sec_uid=alice&sec_uid=bob", ""),
+    ("https://www.douyin.com/user/alice/?sec_uid=alice", "alice"),
+    ("https://example.invalid/user/bob", ""),
+    ("https://www.douyin.com/user/alice/other", ""),
+])
+def test_identity_cannot_be_injected_by_query_content(target, expected):
+    client = DouyinClient()
+    try:
+        assert client.extract_sec_uid(target) == DouyinAdapter._profile_sec_uid(target) == expected
+    finally:
+        client.close()
+
+
+def test_user_and_room_placeholder_ids_cannot_mask_valid_session_fields(monkeypatch):
+    from douyin_monitor.douyin_evidence import read_user
+
+    result = {}
+    read_user(result, {"sec_uid": "alice", "live_status": 1, "room_id": "0",
+                       "room_id_str": "202", "web_rid": "0", "room": {"web_rid": "101"}}, "alice")
+    assert result["room_id"] == "202" and result["web_rid"] == "101"
+    client = DouyinClient()
+    monkeypatch.setattr(client, "_get_live_room_page", lambda _: live_room_page(
+        "101", "alice", room={"id_str": "0", "id": 202, "status": 2}))
+    try:
+        assert client.check_live_by_room_page("101", "alice")["room_id"] == "202"
+    finally:
+        client.close()
