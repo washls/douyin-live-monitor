@@ -5,7 +5,7 @@ from __future__ import annotations
 import ctypes
 from contextlib import ExitStack
 from ctypes import wintypes as w
-from tkinter import ttk
+from tkinter import TclError, ttk
 
 from .windows_integration import IS_WINDOWS
 
@@ -18,6 +18,22 @@ if IS_WINDOWS:
     _user.GetDC.restype = _gdi.CreateCompatibleDC.restype = w.HDC
     _gdi.CreateCompatibleBitmap.restype = w.HBITMAP
     _gdi.SelectObject.restype = w.HGDIOBJ
+
+
+def window_frame_size(window) -> tuple[int, int]:
+    """Return the native border and title bar omitted by Tk's geometry size."""
+    if not IS_WINDOWS:
+        return 0, 0
+    try:
+        owner = w.HWND(_user.GetAncestor(w.HWND(window.winfo_id()), 2))
+        outer, client = w.RECT(), w.RECT()
+        if (owner and _user.GetWindowRect(owner, ctypes.byref(outer))
+                and _user.GetClientRect(owner, ctypes.byref(client))):
+            return (max(0, outer.right - outer.left - client.right),
+                    max(0, outer.bottom - outer.top - client.bottom))
+    except (TclError, AttributeError, OSError, TypeError, ValueError, ctypes.ArgumentError):
+        pass
+    return 0, 0
 
 
 def hold_page(notebook: ttk.Notebook, cleanup: ExitStack) -> None:

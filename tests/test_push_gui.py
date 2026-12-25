@@ -486,6 +486,11 @@ def show_overflowing_push_form(app):
     app.root.update()
     assert app.push_canvas.bbox("all")[3] > app.push_canvas.winfo_height()
     assert app.push_tree.yview()[1] < 1
+    # Compact columns fit by default. Exercise genuine overflow after a resize.
+    width = app.push_tree.winfo_width()
+    app.push_tree.column("name", width=width, minwidth=width)
+    app.root.update()
+    assert app.push_tree.xview()[1] < 1
     return app.push_canvas, app.push_tree
 
 
@@ -1313,3 +1318,61 @@ def test_restart_ignores_late_session_events_and_out_of_order_delivery_reports(a
     assert app.push_test_result_var.get() == "summary 5"
     assert "未提交" in app.push_tree.set("a", "result")
     assert not app.streamer_logs.count("studio")
+
+
+@pytest.mark.parametrize("app", [((1366, 728), 1.5), ((1280, 680), 2.0)], indirect=True)
+def test_mapped_windows_including_native_title_bars_fit_taskbar_work_area(app):
+    import ctypes
+    from ctypes import wintypes
+    import sys
+
+    def assert_fits(window):
+        window.update()
+        if sys.platform == "win32":
+            user = ctypes.WinDLL("user32")
+            user.GetAncestor.restype = wintypes.HWND
+            hwnd = wintypes.HWND(user.GetAncestor(wintypes.HWND(window.winfo_id()), 2))
+            rect = wintypes.RECT()
+            assert hwnd and user.GetWindowRect(hwnd, ctypes.byref(rect))
+            bounds = rect.left, rect.top, rect.right, rect.bottom
+        else:
+            bounds = (window.winfo_x(), window.winfo_y(), window.winfo_x() + window.winfo_width(),
+                      window.winfo_y() + window.winfo_height())
+        x, y, width, height = app.work_area
+        assert x <= bounds[0] < bounds[2] <= x + width, bounds
+        assert y <= bounds[1] < bounds[3] <= y + height, bounds
+
+    app.show_window()
+    app.root.deiconify()
+    assert_fits(app.root)
+    app.notebook.select(3)
+    app.root.update()
+    app._open_channel_editor()
+    assert_fits(app.channel_editor)
+    app.channel_editor.tk.call(app.channel_editor.protocol("WM_DELETE_WINDOW"))
+    app.entries = [{"id": "sample", "label": "示例", "url": "https://www.douyin.com/user/sample"}]
+    app._show_streamer_log("sample")
+    assert_fits(app.streamer_log_windows["sample"]["window"])
+
+
+@pytest.mark.parametrize("app", [((1280, 680), 2.0), ((1366, 728), 2.0)], indirect=True)
+def test_compact_push_page_keeps_long_results_and_channel_columns_visible(app):
+    app.show_window()
+    app.root.deiconify()
+    app.notebook.select(3)
+    app.root.update()
+    app._display_push_report({
+        "summary": "已受理 1/3，失败 0，结果未知 1，取消 1。队列已满，1 个目标未提交",
+        "results": [],
+    })
+    app.root.update()
+    app.push_canvas.yview_moveto(1)
+    app.root.update()
+    result = next(widget for widget in app.push_hint.master.winfo_children() if widget is not app.push_hint)
+    assert result.winfo_width() >= result.winfo_reqwidth()
+    assert result.winfo_height() >= result.winfo_reqheight()
+    assert result.winfo_rootx() + result.winfo_width() <= app.push_canvas.winfo_rootx() + app.push_canvas.winfo_width()
+    assert app.push_tree.xview() == (0, 1)
+    assert app.save_push_button.winfo_rooty() + app.save_push_button.winfo_height() <= (
+        app.push_canvas.winfo_rooty() + app.push_canvas.winfo_height()
+    )

@@ -12,6 +12,7 @@ from typing import Any, Callable, Dict, Mapping, Optional
 from .gui_render import show_dialog
 from .push_config import CHANNEL_FIELDS, CHANNEL_TYPES
 from .serverchan import MIGRATION_URL, input_config, needs_legacy_uid
+from .windows_frame import window_frame_size
 
 
 def configure_channel_editor(
@@ -31,7 +32,10 @@ def configure_channel_editor(
     name_var = tk.StringVar(master=window, value=channel["name"] if channel else "")
     reveal_var = tk.BooleanVar(master=window, value=False)
     owner = window.master
-    max_height = min(px(500), owner.winfo_height()) if owner.winfo_viewable() else None
+    frame_width, frame_height = window_frame_size(owner)
+    available_width = max(1, owner.winfo_width() - frame_width)
+    available_height = max(1, owner.winfo_height() - frame_height)
+    max_height = min(px(500), available_height) if owner.winfo_viewable() else None
 
     if max_height:
         window.withdraw()
@@ -192,12 +196,12 @@ def configure_channel_editor(
     canvas = build_scrollable_form(window, build, padding=px(22))
     if max_height:
         window.geometry("")
-        canvas.configure(width=min(px(550), owner.winfo_width() - px(24)))
-        window.minsize(min(px(440), owner.winfo_width()), min(px(200), max_height))
+        canvas.configure(width=min(px(550), max(1, available_width - px(24))))
+        window.minsize(min(px(440), available_width), min(px(200), max_height))
         window.update_idletasks()
-        x = owner.winfo_rootx() + max(0, (owner.winfo_width() - window.winfo_reqwidth()) // 2)
-        offset = (owner.winfo_height() - window.winfo_reqheight()) // 2
-        y = owner.winfo_rooty() + max(0, min(offset, owner.winfo_height() - max_height))
+        x = owner.winfo_rootx() + max(0, (available_width - window.winfo_reqwidth()) // 2)
+        offset = (available_height - window.winfo_reqheight()) // 2
+        y = owner.winfo_rooty() + max(0, min(offset, available_height - max_height))
         window.geometry(f"+{x}+{y}")
         show_dialog(window)
     window.protocol("WM_DELETE_WINDOW", close)

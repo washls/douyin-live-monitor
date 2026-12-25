@@ -50,6 +50,7 @@ from .streamer_config import (
 )
 from .streamer_logging import StreamerLogHandler, StreamerLogStore
 from .tray_controller import TrayController
+from .windows_frame import window_frame_size
 from .windows_integration import (
     IS_WINDOWS,
     WindowsInstanceGuard,
@@ -391,6 +392,9 @@ class MonitorGui:
         """Fit the completed layout inside the current monitor's work area."""
         self.root.update_idletasks()
         work_x, work_y, work_width, work_height = self.work_area
+        frame_width, frame_height = window_frame_size(self.root)
+        work_width = max(1, work_width - frame_width)
+        work_height = max(1, work_height - frame_height)
         metrics = calculate_window_metrics(
             work_width,
             work_height,
@@ -1047,13 +1051,13 @@ class MonitorGui:
             table, columns=("name", "type", "result"),
             show=("tree", "headings"), selectmode="browse", height=6, style="Push.Treeview",
         )
-        for column, label, width in (
-            ("#0", "发送", 60), ("name", "渠道名称", 288),
-            ("type", "渠道类型", 244), ("result", "最近结果", 240),
+        for column, label, width, minimum in (
+            ("#0", "发送", 60, 60), ("name", "渠道名称", 288, 160),
+            ("type", "渠道类型", 244, 136), ("result", "最近结果", 240, 180),
         ):
             self.push_tree.heading(column, text=label, anchor=tk.CENTER)
             self.push_tree.column(
-                column, width=px(width), minwidth=px(width),
+                column, width=px(width), minwidth=px(minimum),
                 stretch=column != "#0", anchor=tk.CENTER,
             )
         self.push_tree.grid(row=0, column=0, sticky="nsew")
@@ -1076,10 +1080,15 @@ class MonitorGui:
         feedback.grid_columnconfigure(1, weight=1)
         self.push_hint = ttk.Label(feedback, style="Muted.TLabel", wraplength=px(340))
         self.push_hint.grid(row=0, column=0, sticky="w")
-        ttk.Label(
+        result = ttk.Label(
             feedback, textvariable=self.push_test_result_var, style="Muted.TLabel",
-            wraplength=px(430), justify=tk.RIGHT,
-        ).grid(row=0, column=1, sticky="e", padx=(gap, 0))
+            wraplength=px(430), justify=tk.RIGHT, anchor="e",
+        )
+        result.grid(row=0, column=1, sticky="ew", padx=(gap, 0))
+        result.bind(
+            "<Configure>",
+            lambda event: result.configure(wraplength=max(1, event.width - px(4))),
+        )
 
         actions = ttk.Frame(parent)
         actions.grid(row=3, column=0, sticky="ew")
@@ -1614,12 +1623,17 @@ class MonitorGui:
         platform = gui_platform_name(str(entry.get("platform") or "douyin"))
         window.title(f"{platform} · {name} · 实时运行日志")
         window.configure(background=COLORS["surface"])
-        width = min(self._px(780), max(self._px(520), self.root.winfo_width()))
-        height = min(self._px(520), max(self._px(360), self.root.winfo_height()))
-        x = self.root.winfo_rootx() + max(0, (self.root.winfo_width() - width) // 2)
-        y = self.root.winfo_rooty() + max(0, (self.root.winfo_height() - height) // 2)
+        frame_width, frame_height = window_frame_size(self.root)
+        available_width = max(1, self.work_area[2] - frame_width)
+        available_height = max(1, self.work_area[3] - frame_height)
+        width = min(self._px(780), max(self._px(520), self.root.winfo_width()), available_width)
+        height = min(self._px(520), max(self._px(360), self.root.winfo_height()), available_height)
+        x = self.root.winfo_rootx() + (self.root.winfo_width() - width - frame_width) // 2
+        y = self.root.winfo_rooty() + (self.root.winfo_height() - height - frame_height) // 2
+        x = self.work_area[0] + min(available_width - width, max(0, x - self.work_area[0]))
+        y = self.work_area[1] + min(available_height - height, max(0, y - self.work_area[1]))
         window.geometry(f"{width}x{height}+{x}+{y}")
-        window.minsize(self._px(520), self._px(340))
+        window.minsize(min(width, self._px(520)), min(height, self._px(340)))
 
         content = ttk.Frame(
             window, style="Surface.TFrame", padding=self._px(16)
