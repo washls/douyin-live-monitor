@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import sys
 import threading
 import time
 from collections import deque
@@ -23,7 +22,7 @@ from .monitor_errors import ProfileLinkError, failure_reason, retry_delay, trans
 from .platform_clients import MIN_CHECK_INTERVALS, platform_name, public_watch_url
 from .notifier import MultiChannelNotifier, messages
 from .push_types import DeliveryReport, PushMessage
-from .runtime import safe_print
+from .runtime import ConsoleCommands, safe_print
 
 
 logger = logging.getLogger(__name__)
@@ -81,6 +80,7 @@ class MonitorService:
         if not isinstance(enable_console_stop, bool):
             raise ValueError("enable_console_stop 必须是布尔值")
         self.enable_console_stop = enable_console_stop
+        self._console: Optional[ConsoleCommands] = None
 
         self.running = False
         self.exit_requested = False
@@ -191,6 +191,14 @@ class MonitorService:
 
     def _process_exit_request(self) -> bool:
         """Handle the signal flag at a scheduler safe point, outside critical sections."""
+        if self._console is not None and not self.exit_requested and not self._stop_event.is_set():
+            command = self._console.poll()
+            if command in {"q", "quit", "exit", "stop", "退出"}:
+                self.exit_requested = True
+                if not self.quiet:
+                    safe_print("正在停止全部监控任务...")
+            elif command:
+                safe_print("未知命令，请输入 q 后回车退出。")
         if self.exit_requested and not self._stop_event.is_set():
             self.stop()
         return self._stop_event.is_set()
@@ -1269,26 +1277,4 @@ class MonitorService:
                 self._push_dispatcher.close()
 
     def _start_stop_listener(self) -> None:
-        stdin = getattr(sys, "stdin", None)
-        if stdin is None or not hasattr(stdin, "isatty") or not stdin.isatty():
-            return
-
-        def listen() -> None:
-            while self.running:
-                try:
-                    command = input().strip().lower()
-                except (EOFError, KeyboardInterrupt):
-                    return
-                if command in {"q", "quit", "exit", "stop", "退出"}:
-                    if not self.quiet:
-                        safe_print("正在停止全部监控任务...")
-                    self.stop()
-                    return
-                if command:
-                    safe_print("未知命令；输入 q 后回车退出。")
-
-        threading.Thread(
-            target=listen,
-            name="monitor-service-stop-listener",
-            daemon=True,
-        ).start()
+        self._console = ConsoleCommands()

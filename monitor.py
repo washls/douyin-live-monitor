@@ -494,7 +494,12 @@ def main():
         help="静默模式 (仅错误输出)",
     )
 
-    args = parser.parse_args()
+    try:
+        args = parser.parse_args()
+    finally:
+        # argparse writes --version and --help before the logger exists.
+        runtime.flush_console(sys.stdout)
+        runtime.flush_console(sys.stderr)
     setup_logging()
     for name in ("config", "test_channel", "add_streamer", "remove_streamer",
                  "enable_streamer", "disable_streamer", "diagnose_douyin"):
