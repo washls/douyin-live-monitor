@@ -1376,3 +1376,15 @@ def test_compact_push_page_keeps_long_results_and_channel_columns_visible(app):
     assert app.save_push_button.winfo_rooty() + app.save_push_button.winfo_height() <= (
         app.push_canvas.winfo_rooty() + app.push_canvas.winfo_height()
     )
+
+
+def test_idle_tray_exit_drops_remaining_commands_before_tk_shutdown(app):
+    app.show_window()
+    app.root.deiconify()
+    app.root.update()
+    app.event_queue.put({"type": "tray_exit"})
+    app.event_queue.put({"type": "tray_open"})
+    app._drain_events()
+    app._drain_events()
+    assert app.runtime_closed
+    assert not app.root.winfo_exists()

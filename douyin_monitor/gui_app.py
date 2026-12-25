@@ -2121,6 +2121,8 @@ class MonitorGui:
         self.push_test_notifier = None
 
     def _drain_events(self) -> None:
+        if self.runtime_closed:
+            return
         if self.instance_guard is not None:
             try:
                 if self.instance_guard.activation_requested():
@@ -2134,6 +2136,9 @@ class MonitorGui:
             while True:
                 event = self.event_queue.get_nowait()
                 self._handle_event(event)
+                # A tray exit can destroy Tk synchronously when no work is in flight.
+                if self.runtime_closed:
+                    return
         except queue.Empty:
             pass
         for _ in range(MAX_LOG_EVENTS_PER_TICK):
