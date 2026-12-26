@@ -231,7 +231,8 @@ def assert_scaled_layout_controls_remain_accessible(root, path, streamer_id, mon
     monkeypatch.setattr(gui_app, "IS_WINDOWS", False)
     monkeypatch.setattr(gui_app, "get_autostart_snapshot", lambda: None)
     for work_size, scale in (
-        ((1920, 1040), 1.0), ((1366, 728), 1.25), ((1366, 728), 2.0)
+        ((1920, 1040), 1.0), ((1366, 728), 1.25), ((1600, 860), 1.5),
+        ((1920, 1040), 1.75), ((1366, 728), 2.0), ((1280, 680), 2.0),
     ):
         for after_id in root.tk.call("after", "info"):
             root.after_cancel(after_id)
@@ -259,6 +260,18 @@ def assert_scaled_layout_controls_remain_accessible(root, path, streamer_id, mon
         assert tree.bbox(streamer_id, "platform")[0] < width
         assert tree.cget("xscrollcommand")
 
+        canvas = app.detail_canvas
+        for control in (app.share_mode_combo, app.category_entry):
+            assert control.winfo_viewable()
+            control.event_generate("<FocusIn>")
+            root.update()
+            x = control.winfo_rootx() - canvas.winfo_rootx()
+            y = control.winfo_rooty() - canvas.winfo_rooty()
+            assert 0 <= x < x + control.winfo_width() <= canvas.winfo_width()
+            assert 0 <= y < y + control.winfo_height() <= canvas.winfo_height()
+        assert app.category_entry.winfo_width() == app.url_entry.winfo_width()
+        assert app.share_mode_hint.winfo_reqwidth() <= app.share_mode_hint.winfo_width()
+        assert app.category_hint.winfo_reqwidth() <= app.category_hint.winfo_width()
         app.save_streamer_button.event_generate("<FocusIn>")
         root.update()
         viewport_top = app.detail_canvas.winfo_rooty()
@@ -269,6 +282,90 @@ def assert_scaled_layout_controls_remain_accessible(root, path, streamer_id, mon
         assert save_top >= viewport_top
         assert save_bottom <= viewport_bottom
         assert app.detail_canvas.cget("yscrollcommand")
+        app.shutdown_after_mainloop()
+
+
+def test_douyin_category_editor_add_edit_clear_and_switch_platform(tmp_path, monkeypatch, tk_window):
+    path = tmp_path / "sample.json"
+    config = monitor._default_config()
+    link = "https://live.douyin.com/category/1_2/"
+    original = add_streamer(config, "https://v.douyin.com/test/", "示例", douyin_live_category=link)
+    original["custom_field"] = "preserved"
+    save_config_atomic(path, config)
+    monkeypatch.setattr(MonitorGui, "_start_tray", lambda self: None)
+    monkeypatch.setattr(gui_app, "get_autostart_snapshot", lambda: None)
+    monkeypatch.setattr(gui_app.messagebox, "askyesno", Mock(return_value=True))
+    error = Mock()
+    monkeypatch.setattr(gui_app.messagebox, "showerror", error)
+    monkeypatch.setattr("requests.Session.request", Mock(side_effect=AssertionError("network forbidden")))
+    app = MonitorGui(tk_window, path)
+    try:
+        app.show_window()
+        tk_window.deiconify()
+        app.notebook.select(1)
+        tk_window.update()
+        assert app.category_entry.winfo_viewable() and app.category_entry.get() == link
+        mode = app.share_mode_combo
+        assert mode.winfo_viewable() and mode.get() == "关闭"
+        assert tuple(mode["values"]) == ("关闭", "仅对照", "补查地址")
+        app._set_running_ui(True)
+        assert app.category_entry.instate(["disabled"]) and mode.instate(["disabled"])
+        app._set_running_ui(False)
+        assert not app.category_entry.instate(["disabled"]) and mode.instate(["readonly", "!disabled"])
+        before = path.read_bytes()
+        mode.current(1)
+        app.streamer_category_var.set(link + "?token=test")
+        app.save_streamer_button.invoke()
+        error.assert_called_once()
+        assert path.read_bytes() == before
+        assert app.entries == [original]
+        app.streamer_category_var.set("https://live.douyin.com/category/3")
+        app.save_streamer_button.invoke()
+        tk_window.update()
+        edited = gui_app.load_config(path)["streamers"][0]
+        assert edited == {**original, "douyin_live_category": "https://live.douyin.com/category/3",
+                          "douyin_share_mode": "observe"}
+        assert mode.get() == "仅对照"
+        mode.current(0)
+        app.save_streamer_button.invoke()
+        tk_window.update()
+        disabled = gui_app.load_config(path)["streamers"][0]
+        assert disabled.get("douyin_share_mode", "off") == "off"
+        assert disabled["douyin_live_category"] == edited["douyin_live_category"]
+        app.category_entry.delete(0, tk.END)
+        app.save_streamer_button.invoke()
+        tk_window.update()
+        assert "douyin_live_category" not in gui_app.load_config(path)["streamers"][0]
+
+        app._new_streamer()
+        assert not app.category_entry.winfo_manager() and not app.category_entry.get()
+        assert not mode.winfo_manager() and mode.get() == "关闭"
+        app.streamer_url_var.set("https://www.douyin.com/user/other")
+        assert app.category_entry.winfo_manager() and mode.winfo_manager()
+        mode.current(2)
+        app.category_entry.insert(0, link)
+        app.save_streamer_button.invoke()
+        tk_window.update()
+        first, second = gui_app.load_config(path)["streamers"]
+        assert "douyin_live_category" not in first and second["douyin_live_category"] == link
+        assert second["douyin_share_mode"] == "recover"
+        app.streamer_tree.selection_set(first["id"])
+        tk_window.update()
+        assert mode.get() == "关闭"
+        app.streamer_tree.selection_set(second["id"])
+        tk_window.update()
+        assert mode.get() == "补查地址"
+        app.streamer_url_var.set("https://live.bilibili.com/1234")
+        assert not app.category_entry.winfo_manager() and not app.category_entry.get()
+        assert not mode.winfo_manager() and mode.get() == "关闭"
+        app.save_streamer_button.invoke()
+        tk_window.update()
+        saved_first, saved_second = gui_app.load_config(path)["streamers"]
+        assert saved_first == first
+        assert saved_second["id"] == second["id"] and saved_second["platform"] == "bilibili"
+        assert "douyin_live_category" not in saved_second and "douyin_share_mode" not in saved_second
+        error.assert_called_once()
+    finally:
         app.shutdown_after_mainloop()
 
 

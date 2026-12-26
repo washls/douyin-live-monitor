@@ -163,9 +163,50 @@ def test_configuration_commands_do_not_acquire_the_monitor_lock(monkeypatch, cap
     assert "测试主播" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("mode", [None, "off", "observe", "recover"])
+def test_add_streamer_with_optional_douyin_settings_is_config_only(tmp_path, monkeypatch, mode):
+    path = tmp_path / "example.json"
+    url = "https://www.douyin.com/user/demo"
+    category = "https://live.douyin.com/category/1_2/"
+    forbidden = Mock(side_effect=AssertionError("unexpected monitoring"))
+    monkeypatch.setattr(monitor, "setup_logging", Mock())
+    monkeypatch.setattr(windows_integration.WindowsInstanceGuard, "acquire_monitor", forbidden)
+    monkeypatch.setattr(application, "create_monitor_service", forbidden)
+    args = ["monitor.py", "--config", str(path), "--add-streamer"]
+    extra = ["--douyin-share-mode", mode] if mode else []
+    monkeypatch.setattr(sys, "argv", [*args, url, "--douyin-live-category", category, "--label", "主播", *extra])
+    monitor.main()
+    monkeypatch.setattr(sys, "argv", [*args, url + "_other"])
+    monitor.main()
+    first, second = monitor.load_config(path)["streamers"]
+    assert first["douyin_live_category"] == category and first["label"] == "主播"
+    assert first.get("douyin_share_mode") == (mode if mode in ("observe", "recover") else None)
+    assert "douyin_live_category" not in second and "douyin_share_mode" not in second
+    forbidden.assert_not_called()
+
+
+@pytest.mark.parametrize("args", [
+    ["--list-streamers", "--douyin-live-category", "https://live.douyin.com/category/1"],
+    ["--add-streamer", "https://live.bilibili.com/1", "--douyin-live-category", "https://live.douyin.com/category/1"],
+    ["--add-streamer", "https://v.douyin.com/demo/", "--douyin-live-category", "https://live.douyin.com/category/1?q"],
+    ["--list-streamers", "--douyin-share-mode", "observe"],
+    ["--add-streamer", "https://live.bilibili.com/1", "--douyin-share-mode", "off"],
+    ["--add-streamer", "https://v.douyin.com/demo/", "--douyin-share-mode", "yes"],
+])
+def test_invalid_douyin_options_rejected_before_reading_or_writing_config(monkeypatch, args):
+    prepare_cli(monkeypatch, args)
+    forbidden = Mock(side_effect=AssertionError("unexpected action"))
+    monkeypatch.setattr(monitor, "load_config", forbidden)
+    monkeypatch.setattr(windows_integration.WindowsInstanceGuard, "acquire_monitor", forbidden)
+    with pytest.raises(SystemExit) as caught:
+        monitor.main()
+    assert caught.value.code == 2
+    forbidden.assert_not_called()
+
+
 @pytest.mark.parametrize("option", [
     "--test-channel", "--add-streamer", "--remove-streamer", "--enable-streamer",
-    "--disable-streamer", "--config", "--diagnose-douyin",
+    "--disable-streamer", "--config", "--diagnose-douyin", "--douyin-live-category", "--douyin-share-mode",
 ])
 def test_explicit_empty_option_never_enters_monitor(monkeypatch, option):
     prepare_cli(monkeypatch, [option, ""])

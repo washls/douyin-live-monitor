@@ -12,6 +12,8 @@ import tempfile
 import threading
 import time
 
+from .douyin_evidence import web_room_key
+
 logger = logging.getLogger(__name__)
 _TTL = 30 * 86400
 _LIMIT = 100
@@ -22,7 +24,7 @@ def _key(sec_uid: str) -> str:
 
 
 def _valid_room(value: object) -> bool:
-    return isinstance(value, str) and bool(re.fullmatch("[0-9]{1,32}", value) and value.strip("0"))
+    return isinstance(value, str) and bool(web_room_key(value))
 
 
 class RoomCache:
@@ -30,6 +32,7 @@ class RoomCache:
 
     def __init__(self, path: Path | None = None):
         self._lock = threading.Lock()
+        self._write_lock = threading.Lock()
         self._path = path
         self._entries: dict[str, dict] = {}
         if path is None:
@@ -64,7 +67,7 @@ class RoomCache:
             self._prune(int(time.time()))
             return self._entries.get(_key(sec_uid), {}).get("web_rid", "")
 
-    def remember(self, sec_uid: str, web_rid: str) -> None:
+    def remember(self, sec_uid: str, web_rid: str, *, executor=None) -> None:
         if not sec_uid or not _valid_room(web_rid):
             return
         with self._lock:
@@ -76,18 +79,36 @@ class RoomCache:
                 return
             self._entries[key] = {"web_rid": web_rid, "verified_at": now}
             self._prune(now)
-            self._save()
+        self._persist(executor)
 
-    def forget(self, sec_uid: str, web_rid: str = "") -> None:
+    def forget(self, sec_uid: str, web_rid: str = "", *, executor=None) -> None:
         with self._lock:
             # A late mismatch must not invalidate a newer, verified association.
             key = _key(sec_uid)
             if web_rid and self._entries.get(key, {}).get("web_rid") != web_rid:
                 return
-            if self._entries.pop(key, None):
-                self._save()
+            if not self._entries.pop(key, None):
+                return
+        self._persist(executor)
+
+    def _persist(self, executor) -> None:
+        if self._path is None:
+            return
+        if executor is None:
+            self._save()
+        else:
+            executor.submit(self._save)
 
     def _save(self) -> None:
+        # Serialize disk writes, but never block a room lookup behind the disk.
+        # Snapshot *after* acquiring the writer lock so a late task cannot put
+        # back a room that another task has already revoked.
+        with self._write_lock:
+            with self._lock:
+                data = self._entries.copy()
+            self._write(data)
+
+    def _write(self, data: dict) -> None:
         if self._path is None:
             return
         temp = None
@@ -97,7 +118,7 @@ class RoomCache:
                 prefix=".douyin_room_cache.", suffix=".tmp", delete=False,
             ) as stream:
                 temp = Path(stream.name)
-                json.dump(self._entries, stream)
+                json.dump(data, stream)
             os.replace(temp, self._path)
         except OSError:
             logger.warning("无法保存抖音房间缓存，本次运行仅使用内存")

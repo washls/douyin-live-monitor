@@ -87,6 +87,8 @@ CLOSE_ACTION_LABELS = {
     "hide_to_tray": "隐藏到任务栏托盘",
 }
 CLOSE_ACTION_VALUES = {label: value for value, label in CLOSE_ACTION_LABELS.items()}
+SHARE_MODE_LABELS = {"off": "关闭", "observe": "仅对照", "recover": "补查地址"}
+SHARE_MODE_VALUES = {label: value for value, label in SHARE_MODE_LABELS.items()}
 
 BASE_DPI = 96
 BASE_WINDOW_SIZE = (1080, 700)
@@ -95,6 +97,7 @@ TRAY_READY_TIMEOUT_MS = 5000
 
 PLATFORM_LINK_EXAMPLES = (
     "抖音：www.douyin.com/user/主播ID 或 v.douyin.com/分享码\n"
+    "抖音分类链接（选填）：https://live.douyin.com/category/1_2\n"
     "B站：live.bilibili.com/房间号\n"
     "虎牙：www.huya.com/房间号或别名\n"
     "斗鱼：www.douyu.com/房间号或别名\n"
@@ -492,6 +495,8 @@ class MonitorGui:
         self.streamer_id_var = tk.StringVar(master=self.root)
         self.streamer_label_var = tk.StringVar(master=self.root)
         self.streamer_url_var = tk.StringVar(master=self.root)
+        self.streamer_share_mode_var = tk.StringVar(master=self.root, value=SHARE_MODE_LABELS["off"])
+        self.streamer_category_var = tk.StringVar(master=self.root)
         self.streamer_platform_var = tk.StringVar(master=self.root, value="输入链接后自动识别")
         self.streamer_enabled_var = tk.BooleanVar(master=self.root, value=True)
         self.push_mode_var = tk.StringVar(master=self.root, value=self.config.get("push_mode", "all"))
@@ -782,7 +787,7 @@ class MonitorGui:
         form = ttk.Frame(parent, padding=(0, 0, px(8), 0))
         form.grid(row=1, column=0, sticky="ew")
         form.grid_columnconfigure(1, weight=1)
-        for row, label in enumerate(("主播链接", "平台", "显示名称", "本地 ID")):
+        for row, label in ((0, "主播链接"), (1, "平台"), (2, "显示名称"), (7, "本地 ID")):
             ttk.Label(form, text=label).grid(
                 row=row, column=0, sticky="w", padx=(0, px(16)), pady=row_gap
             )
@@ -792,32 +797,57 @@ class MonitorGui:
             form, textvariable=self.streamer_platform_var, style="Muted.TLabel",
         )
         self.streamer_platform_label.grid(row=1, column=1, sticky="ew")
-        self.streamer_url_var.trace_add("write", self._update_streamer_platform)
         self.label_entry = ttk.Entry(form, textvariable=self.streamer_label_var)
         self.label_entry.grid(row=2, column=1, sticky="ew", pady=row_gap)
+        self.share_mode_label = ttk.Label(form, text="第三路")
+        self.share_mode_label.grid(row=3, column=0, sticky="w", padx=(0, px(16)), pady=row_gap)
+        self.share_mode_combo = ttk.Combobox(
+            form, textvariable=self.streamer_share_mode_var, values=tuple(SHARE_MODE_LABELS.values()),
+            state="readonly", width=14,
+        )
+        self.share_mode_combo.grid(row=3, column=1, sticky="w", pady=row_gap)
+        # Scrolling through a compact form must not enable a source by accident.
+        self.share_mode_combo.bind("<MouseWheel>", lambda event: self._scroll_form(event, self.detail_canvas) or "break")
+        self.share_mode_hint = ttk.Label(
+            form, text="仅对照不改变监控结果。补查地址会尝试找回直播间。",
+            style="Muted.TLabel", wraplength=px(280),
+        )
+        self.share_mode_hint.grid(row=4, column=1, sticky="ew", pady=(0, row_gap))
+        self.category_label = ttk.Label(form, text="分类链接")
+        self.category_label.grid(row=5, column=0, sticky="w", padx=(0, px(16)), pady=row_gap)
+        self.category_entry = ttk.Entry(form, textvariable=self.streamer_category_var)
+        self.category_entry.grid(row=5, column=1, sticky="ew", pady=row_gap)
+        self.category_hint = ttk.Label(
+            form, text="选填抖音直播分类页链接，仅开启第三路时使用。",
+            style="Muted.TLabel", wraplength=px(280),
+        )
+        self.category_hint.grid(row=6, column=1, sticky="ew", pady=(0, row_gap))
+        self.streamer_url_var.trace_add("write", self._update_streamer_platform)
+        self._update_streamer_platform()
         ttk.Entry(form, textvariable=self.streamer_id_var, state="readonly").grid(
-            row=3, column=1, sticky="ew", pady=row_gap
+            row=7, column=1, sticky="ew", pady=row_gap
         )
         self.enabled_check = ttk.Checkbutton(form, text="启用此主播", variable=self.streamer_enabled_var)
-        self.enabled_check.grid(row=4, column=1, sticky="w", pady=2 * row_gap)
+        self.enabled_check.grid(row=8, column=1, sticky="w", pady=2 * row_gap)
         self.save_streamer_button = ttk.Button(
             form, text="保存主播", style="Primary.TButton", command=self._save_streamer,
         )
-        self.save_streamer_button.grid(row=5, column=1, sticky="e", pady=(px(4), px(18)))
-        ttk.Separator(form).grid(row=6, column=0, columnspan=2, sticky="ew")
+        self.save_streamer_button.grid(row=9, column=1, sticky="e", pady=(px(4), px(18)))
+        ttk.Separator(form).grid(row=10, column=0, columnspan=2, sticky="ew")
         self.platform_support_label = ttk.Label(
             form, text=PLATFORM_LINK_EXAMPLES, style="Muted.TLabel", justify=tk.LEFT,
         )
-        self.platform_support_label.grid(row=8, column=0, columnspan=2, sticky="ew")
+        self.platform_support_label.grid(row=12, column=0, columnspan=2, sticky="ew")
         self.examples_button = ttk.Button(
             form, text="查看链接示例", command=self._toggle_link_examples,
         )
-        self.examples_button.grid(row=7, column=0, columnspan=2, sticky="w", pady=px(12))
+        self.examples_button.grid(row=11, column=0, columnspan=2, sticky="w", pady=px(12))
         self.platform_support_label.grid_remove()
 
         def fit_labels(event):
             self.platform_support_label.configure(wraplength=max(1, event.width - px(12)))
-            self.streamer_platform_label.configure(wraplength=max(1, event.width - px(104)))
+            for hint in (self.streamer_platform_label, self.share_mode_hint, self.category_hint):
+                hint.configure(wraplength=max(1, event.width - px(104)))
 
         form.bind("<Configure>", fit_labels, add="+")
 
@@ -1527,7 +1557,8 @@ class MonitorGui:
     def _show_selection_summary(self, key: str) -> None:
         title = compact_ui_text(self.runtime_by_id.get(key, {}).get("title"), 160)
         notification = compact_ui_text(self.runtime_by_id.get(key, {}).get("notification_status"), 160)
-        self.overview.show_selection(key, title, notification, self.streamer_logs.get(key))
+        health = self.runtime_by_id.get(key, {}).get("source_health", ())
+        self.overview.show_selection(key, title, notification, self.streamer_logs.get(key), health)
 
     def _on_status_tree_double_click(self, event) -> None:
         streamer_id = self.status_tree.identify_row(event.y)
@@ -1755,6 +1786,8 @@ class MonitorGui:
         self.streamer_id_var.set("新增后自动生成")
         self.streamer_label_var.set("")
         self.streamer_url_var.set("")
+        self.streamer_share_mode_var.set(SHARE_MODE_LABELS["off"])
+        self.streamer_category_var.set("")
         self.streamer_enabled_var.set(True)
         self.notebook.select(1)
         self.detail_canvas.yview_moveto(0)
@@ -1773,6 +1806,9 @@ class MonitorGui:
         self.streamer_id_var.set(streamer_id)
         self.streamer_label_var.set(entry.get("label", ""))
         self.streamer_url_var.set(entry["url"])
+        self.streamer_share_mode_var.set(SHARE_MODE_LABELS[entry.get("douyin_share_mode", "off")])
+        self.streamer_category_var.set(entry.get("douyin_live_category", ""))
+        self.category_entry.xview_moveto(0)
         self.streamer_enabled_var.set(entry.get("enabled", True))
         if not self.monitoring_ui_active and not self.testing_push:
             self.remove_button.configure(state=tk.NORMAL)
@@ -1790,16 +1826,26 @@ class MonitorGui:
         url = self.streamer_url_var.get().strip()
         color = COLORS["muted"]
         label = "输入链接后自动识别"
+        platform = ""
         if url:
             try:
+                validate_platform_url(url)
                 platform = infer_platform(url)
-                validate_platform_url(url, platform)
                 label = gui_platform_name(platform)
             except ValueError as exc:
                 label = compact_ui_text(str(exc), 80)
                 color = COLORS["warning"]
         self.streamer_platform_var.set(label)
         self.streamer_platform_label.configure(foreground=color)
+        if platform and platform != "douyin":
+            self.streamer_share_mode_var.set(SHARE_MODE_LABELS["off"])
+            self.streamer_category_var.set("")
+        for widget in (self.share_mode_label, self.share_mode_combo, self.share_mode_hint,
+                       self.category_label, self.category_entry, self.category_hint):
+            if platform == "douyin":
+                widget.grid()
+            else:
+                widget.grid_remove()
 
     def _retire_streamer_data(self, streamer_id: str) -> None:
         self._retired_log_ids.add(streamer_id)
@@ -1814,6 +1860,9 @@ class MonitorGui:
             previous = next((item for item in self.entries if item["id"] == self.selected_streamer_id), None)
             candidate = deepcopy(self.config)
             url = validate_platform_url(self.streamer_url_var.get())
+            douyin = infer_platform(url) == "douyin"
+            mode = SHARE_MODE_VALUES[self.streamer_share_mode_var.get()] if douyin else None
+            category = self.streamer_category_var.get().strip() if douyin else ""
             if self.selected_streamer_id:
                 entry = update_streamer(
                     candidate,
@@ -1821,12 +1870,16 @@ class MonitorGui:
                     url,
                     label=self.streamer_label_var.get(),
                     enabled=self.streamer_enabled_var.get(),
+                    douyin_share_mode=mode,
+                    douyin_live_category=category,
                 )
             else:
                 entry = add_streamer(
                     candidate,
                     url,
                     label=self.streamer_label_var.get(),
+                    douyin_share_mode=mode,
+                    douyin_live_category=category or None,
                 )
                 entry["enabled"] = self.streamer_enabled_var.get()
             replaced = bool(previous and previous["url"] != entry["url"])
@@ -1989,11 +2042,13 @@ class MonitorGui:
             state=tk.DISABLED if self.testing_push else tk.NORMAL,
         )
         edit_state = tk.DISABLED if running or self.testing_push else tk.NORMAL
+        self.share_mode_combo.configure(state=tk.DISABLED if edit_state == tk.DISABLED else "readonly")
         for widget in (
             self.new_button,
             self.overview.new,
             self.label_entry,
             self.url_entry,
+            self.category_entry,
             self.enabled_check,
             self.save_streamer_button,
             self.notify_end_check,

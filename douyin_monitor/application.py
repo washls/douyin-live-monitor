@@ -12,7 +12,8 @@ from .notifier import MultiChannelNotifier, ServerChanNotifier, create_notifier
 from .push_channels import PushDispatcher
 from .worker import DouyinLiveMonitor
 from .config_loader import load_streamer_entries as load_streamer_entries
-from .streamer_config import normalize_app_config
+from .platform_clients import infer_platform
+from .streamer_config import normalize_app_config, validate_douyin_live_category, validate_douyin_share_mode
 
 
 def create_monitor_worker(
@@ -28,8 +29,15 @@ def create_monitor_worker(
     room_cache: Optional[RoomCache] = None,
 ) -> DouyinLiveMonitor:
     """Create one notification-state worker without importing a UI module."""
+    worker_config = dict(config)
+    for key, validate in (("douyin_live_category", validate_douyin_live_category),
+                          ("douyin_share_mode", validate_douyin_share_mode)):
+        worker_config.pop(key, None)
+        if key in entry:
+            platform = entry.get("platform") or infer_platform(str(entry["url"]))
+            worker_config[key] = validate(entry[key], platform)
     return DouyinLiveMonitor(
-        dict(config),
+        worker_config,
         target_url=str(entry["url"]),
         debug=debug,
         daily_reminder_managed_externally=True,

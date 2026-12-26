@@ -2,6 +2,8 @@ import json
 
 import pytest
 
+from douyin_monitor.config_loader import load_config
+from douyin_monitor.gui_settings import settings_snapshot
 from douyin_monitor.streamer_config import (
     add_streamer,
     migrate_legacy_streamer,
@@ -12,6 +14,105 @@ from douyin_monitor.streamer_config import (
     set_streamer_enabled,
     update_streamer,
 )
+
+
+@pytest.mark.parametrize("path", ["1", "1_23/", "111_222_0"])
+def test_douyin_category_survives_edit_settings_and_reload(tmp_path, path):
+    link = "https://live.douyin.com/category/" + path
+    config = {"streamers": []}
+    row = add_streamer(config, "https://v.douyin.com/example/", douyin_live_category=link)
+    saved = tmp_path / "example.json"
+    save_config_atomic(saved, config)
+    loaded = load_config(saved)
+    update_streamer(loaded, row["id"], row["url"], label="更新名称", enabled=False)
+    save_config_atomic(saved, settings_snapshot(loaded, settings={"check_interval": 60}))
+    edited, = load_config(saved)["streamers"]
+    assert edited == {**row, "label": "更新名称", "enabled": False, "douyin_live_category": link}
+
+
+@pytest.mark.parametrize("value", [
+    None, 123, False, [], "", "http://live.douyin.com/category/1",
+    "https://live.douyin.com.evil.invalid/category/1", "https://user@live.douyin.com/category/1",
+    "https://live.douyin.com:443/category/1", "https://live.douyin.com/123",
+    *("https://live.douyin.com/category/" + path for path in (
+        "", "_1", "1__2", "1_", "３", "1?token=test", "1#fragment", "1?", "1#", "1/2", "1%2F", "1\n",
+    )),
+])
+def test_invalid_douyin_category_rejected_before_migration(tmp_path, value):
+    saved = tmp_path / "example.json"
+    row = {"url": "https://www.douyin.com/user/example", "douyin_live_category": value}
+    original = json.dumps({"streamers": [row]})
+    saved.write_text(original, encoding="utf-8")
+    with pytest.raises(ValueError, match="douyin_live_category"):
+        load_config(saved)
+    assert saved.read_text(encoding="utf-8") == original
+
+
+def test_douyin_category_is_per_streamer_and_cannot_move_to_another_platform():
+    category = "https://live.douyin.com/category/1_2"
+    other = "https://live.bilibili.com/12345"
+    config = {"streamers": []}
+    with pytest.raises(ValueError, match="douyin_live_category"):
+        normalize_app_config({"douyin_live_category": category})
+    with pytest.raises(ValueError, match="douyin_live_category"):
+        normalize_streamers({"streamers": [
+            {"url": other, "platform": "bilibili", "douyin_live_category": category},
+        ]})
+    with pytest.raises(ValueError, match="douyin_live_category"):
+        add_streamer(config, other, douyin_live_category=category)
+    row = add_streamer(config, "https://www.douyin.com/user/test", douyin_live_category=category)
+    with pytest.raises(ValueError, match="douyin_live_category"):
+        update_streamer(config, row["id"], other)
+    assert config["streamers"] == [row]
+
+
+def test_share_mode_is_opt_in_preserved_on_edit_and_independent_of_category(tmp_path):
+    category = "https://live.douyin.com/category/1_2"
+    url = "https://www.douyin.com/user/demo"
+    config = {"streamers": []}
+    first = add_streamer(config, url, douyin_live_category=category)
+    second = add_streamer(config, url + "_other", douyin_share_mode="observe")
+    assert "douyin_share_mode" not in first
+    update_streamer(config, first["id"], url, douyin_share_mode="recover")
+    update_streamer(config, first["id"], url, enabled=False)
+    saved = tmp_path / "sample.json"
+    save_config_atomic(saved, settings_snapshot(config, settings={"check_interval": 60}))
+    loaded = load_config(saved)
+    recovered, observed = loaded["streamers"]
+    assert recovered["douyin_share_mode"] == "recover" and recovered["douyin_live_category"] == category
+    assert observed == second and "douyin_live_category" not in observed
+    disabled = update_streamer(loaded, first["id"], url, douyin_share_mode="off")
+    assert "douyin_share_mode" not in disabled and disabled["douyin_live_category"] == category
+    switched = update_streamer(loaded, second["id"], "https://live.bilibili.com/123")
+    assert switched["platform"] == "bilibili" and "douyin_share_mode" not in switched
+
+
+@pytest.mark.parametrize("mode", [None, 1, True, False, [], {}, "", " observe", "RECOVER", "on"])
+def test_invalid_share_mode_prevents_migration_and_partial_edits(tmp_path, mode):
+    saved = tmp_path / "sample.json"
+    url = "https://www.douyin.com/user/demo"
+    original = json.dumps({"streamers": [{"url": url, "douyin_share_mode": mode}]})
+    saved.write_text(original, encoding="utf-8")
+    with pytest.raises(ValueError, match="douyin_share_mode"):
+        load_config(saved)
+    assert saved.read_text(encoding="utf-8") == original
+    if mode is not None:  # None in a Python call means the option was omitted.
+        config = {"streamers": []}
+        row = add_streamer(config, url, douyin_live_category="https://live.douyin.com/category/1")
+        with pytest.raises(ValueError, match="douyin_share_mode"):
+            update_streamer(config, row["id"], url, douyin_live_category="", douyin_share_mode=mode)
+        assert config["streamers"] == [row]
+
+
+@pytest.mark.parametrize("mode", ["off", "observe", "recover"])
+def test_share_mode_rejected_outside_individual_douyin_entry(mode):
+    other = "https://live.bilibili.com/123"
+    with pytest.raises(ValueError, match="douyin_share_mode"):
+        normalize_app_config({"douyin_share_mode": mode})
+    with pytest.raises(ValueError, match="douyin_share_mode"):
+        normalize_streamers({"streamers": [{"url": other, "platform": "bilibili", "douyin_share_mode": mode}]})
+    with pytest.raises(ValueError, match="douyin_share_mode"):
+        add_streamer({}, other, douyin_share_mode=mode)
 
 
 def test_legacy_single_target_is_imported_without_mutating_state():

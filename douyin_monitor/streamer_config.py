@@ -11,6 +11,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Tuple
 
+from .douyin_share import CATEGORY as DOUYIN_CATEGORY
 from .platform_clients import infer_platform, validate_platform_url
 from .push_config import normalize_push_config
 
@@ -35,6 +36,7 @@ BOOLEAN_CONFIG_FIELDS = {
 }
 CLOSE_ACTIONS = {"exit", "hide_to_tray"}
 DEFAULT_CLOSE_ACTION = "exit"
+DOUYIN_SHARE_MODES = ("off", "observe", "recover")
 
 
 def validate_streamer_url(url: str, platform: str | None = None) -> str:
@@ -45,6 +47,31 @@ def validate_streamer_url(url: str, platform: str | None = None) -> str:
     if len(value) > MAX_URL_LENGTH:
         raise ValueError(f"主播链接不能超过 {MAX_URL_LENGTH} 个字符")
     return validate_platform_url(value, platform=platform)
+
+
+def validate_douyin_live_category(url: str, platform: str = "douyin") -> str:
+    """Allow only public Douyin category links, without credentials or tracking parameters."""
+    if platform != "douyin":
+        raise ValueError("douyin_live_category 仅支持抖音主播")
+    if not isinstance(url, str) or not DOUYIN_CATEGORY.fullmatch(url):
+        raise ValueError("douyin_live_category 必须是抖音直播分类直链，例如 https://live.douyin.com/category/1_2")
+    return url
+
+
+def validate_douyin_share_mode(mode: str, platform: str = "douyin") -> str:
+    """Only an explicit, per-account choice may activate mobile observations."""
+    if platform != "douyin":
+        raise ValueError("douyin_share_mode 仅支持抖音主播")
+    if not isinstance(mode, str) or mode not in DOUYIN_SHARE_MODES:
+        raise ValueError("douyin_share_mode 必须是 off、observe 或 recover")
+    return mode
+
+
+def _set_share_mode(entry: Dict[str, Any], mode: str, platform: str) -> None:
+    if validate_douyin_share_mode(mode, platform) == "off":
+        entry.pop("douyin_share_mode", None)
+    else:
+        entry["douyin_share_mode"] = mode
 
 
 def normalize_app_config(mapping: Mapping[str, Any]) -> Dict[str, Any]:
@@ -97,6 +124,9 @@ def make_streamer(url: str, label: str = "") -> Dict[str, Any]:
 
 def normalize_streamers(config: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], bool]:
     """Validate streamer entries and add missing v1.2 fields in memory."""
+    for key in ("douyin_live_category", "douyin_share_mode"):
+        if key in config:
+            raise ValueError(f"{key} 只能配置在 streamers 中的单个抖音主播条目内")
     raw_entries = config.get(STREAMERS_KEY, [])
     if raw_entries is None:
         raw_entries = []
@@ -120,6 +150,8 @@ def normalize_streamers(config: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], b
             if not isinstance(platform, str):
                 raise ValueError(f"第 {index} 个主播的平台必须是字符串")
             url = validate_streamer_url(str(raw.get("url", "")), platform)
+            if "douyin_live_category" in raw:
+                validate_douyin_live_category(raw["douyin_live_category"], platform)
             streamer_id = str(raw.get("id", "")).strip()
             if not streamer_id:
                 streamer_id = uuid.uuid4().hex[:12]
@@ -135,6 +167,8 @@ def normalize_streamers(config: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], b
                     f"第 {index} 个主播名称不能超过 {MAX_LABEL_LENGTH} 个字符"
                 )
             entry = dict(raw)
+            if "douyin_share_mode" in raw:
+                _set_share_mode(entry, raw["douyin_share_mode"], platform)
             entry.update(
                 {
                     "id": streamer_id,
@@ -299,7 +333,8 @@ def ensure_private_config_permissions(config_path: Path) -> None:
 
 
 def add_streamer(
-    config: Dict[str, Any], url: str, label: str = ""
+    config: Dict[str, Any], url: str, label: str = "", *, douyin_live_category: str | None = None,
+    douyin_share_mode: str | None = None,
 ) -> Dict[str, Any]:
     """Append a unique streamer entry and return it."""
     entries, _ = normalize_streamers(config)
@@ -309,6 +344,10 @@ def add_streamer(
     if any(entry["url"] == clean_url for entry in entries):
         raise ValueError("该主播链接已经在监控列表中")
     entry = make_streamer(clean_url, label=label)
+    if douyin_live_category is not None:
+        entry["douyin_live_category"] = validate_douyin_live_category(douyin_live_category, entry["platform"])
+    if douyin_share_mode is not None:
+        _set_share_mode(entry, douyin_share_mode, entry["platform"])
     entries.append(entry)
     config[STREAMERS_KEY] = entries
     return entry
@@ -345,8 +384,11 @@ def update_streamer(
     url: str,
     label: str = "",
     enabled: bool = True,
+    *,
+    douyin_live_category: str | None = None,
+    douyin_share_mode: str | None = None,
 ) -> Dict[str, Any]:
-    """Update one streamer while preserving its stable local ID."""
+    """Preserve omitted Douyin options. An empty category or explicit off clears that option."""
     entries, _ = normalize_streamers(config)
     exact_id = (streamer_id or "").strip()
     clean_url = validate_streamer_url(url)
@@ -360,10 +402,22 @@ def update_streamer(
         raise ValueError("该主播链接已经在监控列表中")
     for entry in entries:
         if entry["id"] == exact_id:
+            platform = infer_platform(clean_url)
+            category = entry.get("douyin_live_category") if douyin_live_category is None else douyin_live_category
+            if category not in (None, ""):
+                validate_douyin_live_category(category, platform)
+            if douyin_share_mode is not None:
+                _set_share_mode(entry, douyin_share_mode, platform)
+            elif platform != "douyin":
+                entry.pop("douyin_share_mode", None)
+            if category in (None, ""):
+                entry.pop("douyin_live_category", None)
+            else:
+                entry["douyin_live_category"] = category
             entry.update(
                 {
                     "url": clean_url,
-                    "platform": infer_platform(clean_url),
+                    "platform": platform,
                     "label": clean_label,
                     "enabled": bool(enabled),
                 }

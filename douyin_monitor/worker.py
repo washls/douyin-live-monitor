@@ -65,6 +65,7 @@ class DouyinLiveMonitor:
 
         self.state = MonitorState(clock=clock)
         self._pending_offline = False
+        self.poll_timing = None
         self._submit_event = None
         self._update_link = None
         self._watch_revision = 0
@@ -326,6 +327,42 @@ class DouyinLiveMonitor:
             live_url=self.state.stream_live_url,
         )
 
+    def ready_source_check(self) -> Optional[Callable[[], Dict[str, Any]]]:
+        """During a cooldown, only collect completed requests from an active Douyin poll."""
+        adapter = self.client
+        if not isinstance(adapter, DouyinAdapter) or not isinstance(adapter.client, DouyinClient):
+            return None
+        poll = adapter.client._continuous
+        if not poll or not poll.schedule.interval or not profile_identity(self.target_url):
+            return None
+        if not any(future.done() for future in poll.pending.values()):
+            return None
+        return lambda: self.check_continuous(poll.wake, poll.schedule.interval, collect_only=True)
+
+    def check_continuous(self, wake: Callable[[], None], interval: float = 0, *,
+                         collect_only: bool = False) -> Dict[str, Any]:
+        """Keep browser discovery out of one-shot, preview and diagnostic commands."""
+        adapter = self.client
+        if not isinstance(adapter, DouyinAdapter) or not isinstance(adapter.client, DouyinClient):
+            return self.check_once()
+        with self._check_lock:
+            self._raise_if_stopped()
+            adapter.client.enable_continuous(wake, self._stop_event)
+            poll = adapter.client._continuous
+            poll.schedule.interval = interval
+            poll.schedule.collect_only = collect_only
+            poll.mobile.configure(self.config.get("douyin_share_mode", "off"),
+                                  self.config.get("douyin_live_category", ""))
+            try:
+                return self._check_once_locked()
+            finally:
+                poll.schedule.collect_only = False
+                adapter.client.flush_room()
+                if interval and poll.schedule.active:
+                    verified = bool(poll.schedule.key and poll.schedule.key not in poll.rejected
+                                    and adapter.client._resolved_web_room[1] == poll.schedule.key)
+                    self.poll_timing = poll.mobile.snapshot(poll.schedule.snapshot(verified))
+
     def check_once(self) -> Dict[str, Any]:
         """Perform a single live status check."""
         check_lock = getattr(self, "_check_lock", None)
@@ -353,6 +390,11 @@ class DouyinLiveMonitor:
         if result.get("discard_web_rid"):
             # Revoke the link even when the status must wait for another poll.
             self._replace_watch_url(str(result.get("live_url") or ""))
+        if result.get("poll_pending"):
+            self._pending_offline = was_pending
+            if result.get("verified_web_rid") and self.state.status == MonitorState.LIVE:
+                self._replace_watch_url(result["live_url"])
+            return result
         if result.get("indeterminate") or not isinstance(result.get("is_live"), bool):
             reason = result.get("error") or "所有检测方法均无法确认状态"
             error = LiveStatusUnknownError(f"直播状态暂时无法确认: {reason}")

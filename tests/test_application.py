@@ -55,6 +55,35 @@ def test_missing_target_raises_domain_error():
         create_monitor_worker(config(), {"url": ""})
 
 
+def test_douyin_options_are_passed_only_to_the_designated_worker():
+    category = "https://live.douyin.com/category/1_2"
+    entries = [
+        {"id": "one", "url": "https://www.douyin.com/user/first", "douyin_live_category": category},
+        {"id": "two", "url": "https://www.douyin.com/user/second", "douyin_share_mode": "observe"},
+        {"id": "three", "url": "https://live.bilibili.com/123", "platform": "bilibili"},
+        {"id": "four", "url": "https://www.douyin.com/user/fourth", "douyin_live_category": category,
+         "douyin_share_mode": "recover"},
+    ]
+    settings = {**config(), "streamers": entries}
+    service = create_monitor_service(settings, entries)
+    try:
+        assert len(service.streamers) == len(entries)
+        for index, original in enumerate(entries):
+            worker = service.worker_factory(service.streamers[index])
+            try:
+                for key in ("douyin_live_category", "douyin_share_mode"):
+                    assert worker.config.get(key) == original.get(key)
+            finally:
+                worker.close()
+        assert "douyin_live_category" not in settings and "douyin_share_mode" not in settings
+        with pytest.raises(ValueError, match="douyin_live_category"):
+            create_monitor_worker(settings, {"url": entries[2]["url"], "douyin_live_category": category})
+        with pytest.raises(ValueError, match="douyin_share_mode"):
+            create_monitor_worker(settings, {"url": entries[2]["url"], "douyin_share_mode": "recover"})
+    finally:
+        service.close()
+
+
 def test_assembly_normalizes_config_and_disables_console_listener_by_default():
     service = create_monitor_service(config(), [])
 

@@ -56,7 +56,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name='douyin-monitor-v1.9.5',
+    name='douyin-monitor-v1.10.0',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

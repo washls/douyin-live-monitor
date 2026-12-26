@@ -903,6 +903,19 @@ def populate_overview(app):
     app.root.update()
 
 
+def test_overview_displays_source_health_only_for_the_current_streamer(app):
+    populate_overview(app)
+    health = ("双路错峰 · 直链已核验", "直播间  正常 · 95 ms", "资料接口  正常 · 145 ms", "下次检测  12:45:30")
+    app.runtime_by_id["studio"]["source_health"] = health
+    app._refresh_runtime_row("studio")
+    app.root.update()
+    assert app.overview.health.cget("text") == "\n".join(health)
+    assert app.overview.health.winfo_manager()
+    app.overview.filters["attention"].invoke()
+    app.root.update()
+    assert not app.overview.health.winfo_manager()
+
+
 def test_overview_tracks_selection_and_filters_without_mixing_logs(app):
     populate_overview(app)
     view = app.overview

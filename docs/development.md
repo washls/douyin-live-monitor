@@ -39,6 +39,7 @@ python monitor.py --list-streamers
 
 # 添加主播
 python monitor.py --add-streamer "https://www.douyin.com/user/xxxxx" --label "主播名称"
+python monitor.py --add-streamer "https://www.douyin.com/user/yyyyy" --douyin-share-mode recover --douyin-live-category "https://live.douyin.com/category/3_10001"
 python monitor.py --add-streamer "https://live.bilibili.com/123" --label "B站主播"
 
 # 停用、启用或删除主播
@@ -63,8 +64,8 @@ python monitor.py --version
 在 EXE 所在目录打开 PowerShell，按下列示例运行。若已打开图形界面，请先从托盘退出，再执行单次检测。
 
 ```powershell
-Start-Process -FilePath .\douyin-monitor-v1.9.5.exe -ArgumentList '--once' -NoNewWindow -Wait
-Start-Process -FilePath .\douyin-monitor-v1.9.5.exe -ArgumentList '--list-streamers' -NoNewWindow -Wait
+Start-Process -FilePath .\douyin-monitor-v1.10.0.exe -ArgumentList '--once' -NoNewWindow -Wait
+Start-Process -FilePath .\douyin-monitor-v1.10.0.exe -ArgumentList '--list-streamers' -NoNewWindow -Wait
 ```
 
 正式 EXE 使用 Windows GUI 子系统，PowerShell 直接执行时不会自动等待。使用上面的 `Start-Process` 写法可以让命令行输出留在当前终端，并等待任务结束后再返回提示符。
@@ -82,6 +83,34 @@ GUI 和 CLI 经 `application.create_monitor_service()` 创建服务。每个主�
 - T0 为主播任务确认开播，T1 为分发器接纳事件，T2 为各渠道开始 POST，T3 为取得结果或发生异常。
 - `within_100_ms` 统计 100 毫秒内至少发起一次请求的事件数。空闲组用全部事件作分母，未发送的事件计入 `no_post`。
 - `peak_pending` 统计待发目标峰值。满载组先占满四个发送位置，入队后再等 200 毫秒才释放，另有一条普通通知用于测量最长等待。溢出组的未提交结果按目标统计。
+
+## 抖音备用查询对照
+
+在仓库根目录运行 `python -m tools.probe_douyin_fallback`，从标准输入逐行提供 1 至 12 条不带参数的公开直播间直链。加 `--profiles` 改用公开主播主页。两种输入不能混用。默认只测一轮，`--rounds 3` 可做三轮对照。
+
+工具先读取直播间页或资料接口，再用独立匿名会话查询 Webcast 的 `info_by_user`。输出为逐行 JSON，只含样本编号、轮次、对照结论与请求统计。`skipped` 表示未发出备用查询。`probe.state` 只记录房主匹配且状态明确的房间，`unknown` 表示缺乏证据。`address` 为 `candidate` 或 `different` 时还需复核归属及状态。结果不进入监控缓存或通知流程。
+
+单次运行串行检测，备用请求之间至少间隔 10 秒，同账号后两轮间隔至少 60 秒和 180 秒。每次只查一次，超出 5 秒的结果作废。遇到限流或验证页立即停止整批。不同进程不共享额度，请勿同时运行多批或在平台冷却期重启。工具不读取个人配置，仍会对公开链接发出网络请求。
+
+离线复现资料接口故障和备用查询异常可运行 `python -m pytest -q tests/test_douyin_dual_replay.py tests/test_douyin_schedule.py tests/test_probe_douyin_fallback.py`，测试使用合成数据。
+
+### 移动端直播分享页
+
+持续监控中的 `douyin_session.SessionDiscovery` 维护单个主播的场次线索，`DouyinAccess` 统一限制补查请求。单个抖音主播条目可配置 `douyin_share_mode` 和 `douyin_live_category`。模式默认 `off`，仅填写分类不会打开补查。`observe` 仅对照，`recover` 会把候选地址交给直播间页复核。主播身份、场次或主路状态改变时丢弃过期结果。第三路不能调用推送或覆盖主路判定。
+
+持续监控中，`ShareGate` 按分类 URL 与主播标识分别计时。相同分类在 30 秒内复用解析结果。全服务最多 1 个补查在途，每 10 秒最多启动 1 次，同一分类或同一主播的移动页最短间隔均为 60 秒。分类首屏未命中按 60、120、180 秒复查。新场次可使用下一空闲位置。有效心跳的复查间隔取 60 秒与检测周期中较大者，连续无效按 60、180、600、1800 秒退避。单次请求预算 5 秒，移动会话在主机空闲 90 秒后释放旧连接池，无内部重试。
+
+仅在补查条件已满足时，慢主路最多享有 1 秒优先响应时间。收到可信变化时，`recover` 可以缩短相应主路的内容错误退避，保留正常检测间隔、错误次数、停止与限流约束。提早复核以实际发起时间重新计算下一个周期，避免恰逢原定时间时连续确认两次下播。运行 `python -m pytest -q tests/test_douyin_session.py tests/test_douyin_schedule.py tests/test_douyin_idle_pool.py tests/test_probe_douyin_share.py` 可离线检查。
+
+`python -m tools.probe_douyin_share` 是另一项隔离实验，不启动监听器、不读写配置或房间缓存、不下载音视频、不发送通知。默认从标准输入逐行读取三条以空格分隔的直链，依次为主播主页、网页版直播间和本场移动分享页。每批 1 至 12 个不同账号，链接不能带查询参数。下列路径中的大写名称为占位符。
+
+```text
+https://www.douyin.com/user/ACCOUNT https://live.douyin.com/ROOM https://webcast.amemv.com/webcast/reflow/SESSION
+```
+
+只掌握主页和直播分类时，增加 `--category https://live.douyin.com/category/3_10001`，标准输入每行仅需一个公开主页。此模式只取一次该分类首页，按完整账号标识匹配唯一卡片，不翻页。分类卡片只提供待核验的地址和场次，缺少卡片不代表未开播。
+
+默认查一次，`--rounds 2` 或 `--rounds 3` 固定初始场次复查。每个请求至少间隔 10 秒，同账号后两轮至少间隔 60、180 秒。单次只读请求不重试，遇到验证、跳转或限流停止本批。不同进程不共享额度。输出中的 `state=live` 仅表示该场次满足试验条件，`advanced=true` 表示心跳较上次推进。旧场结束、心跳陈旧、归属冲突、页面缺失都按未知处理。工具不能单靠旧直播间场次号追踪下一次开播。
 
 ## 构建与测试
 

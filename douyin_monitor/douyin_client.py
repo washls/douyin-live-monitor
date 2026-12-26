@@ -1,5 +1,7 @@
 """Douyin status checks with identity-bound evidence and per-source diagnostics."""
 
+from __future__ import annotations
+
 import json
 import ipaddress
 import logging
@@ -8,6 +10,8 @@ import re
 import socket
 import time
 import threading
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextvars import copy_context
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
@@ -17,8 +21,13 @@ from urllib.parse import unquote, urljoin, urlparse
 import requests
 from requests.adapters import HTTPAdapter
 from .runtime import BASE_DIR
+from .douyin_discovery import discover_profile
+from .douyin_schedule import API, ROOM, NEVER, SourceSchedule
+from .douyin_session import SessionDiscovery, ShareGate
+from .douyin_share import ROOM_CHALLENGE as _ROOM_CHALLENGE, rate_limit_seconds as _rate_limit_seconds
 from .douyin_evidence import (
-    api_success, first_room_number, profile_identity, read_user, room_identity, room_number, room_state,
+    api_access_restricted, api_success, first_room_number, profile_identity, profile_room_hints,
+    read_user, room_identity, room_number, room_state, web_room_key,
 )
 from .room_cache import RoomCache
 from .monitor_errors import ProfileAccessError, ProfileDNSError, ProfileLinkError, failure_reason
@@ -77,10 +86,6 @@ _MAX_REDIRECTS = 5
 _ALLOWED_REDIRECT_DOMAINS = ("douyin.com", "iesdouyin.com", "amemv.com")
 _ROOM_PAGE_BUDGET_SECONDS = 15.0
 _MAX_ROOM_PAGE_BYTES = 4 * 1024 * 1024
-_ROOM_CHALLENGE = re.compile(
-    r'<title[^>]*>[^<]*(?:登录|验证码|安全验证|访问验证|access denied|captcha)|'
-    r'请完成安全验证|访问过于频繁', re.I,
-)
 
 
 class LiveDecision(Enum):
@@ -108,6 +113,26 @@ class DouyinAccess:
         self._lock = threading.Lock()
         self._until: dict[str, float] = {}
         self._delays: dict[str, float] = {}
+        self._retry_at = 0.0
+        self.share_gate = ShareGate()
+        self._slots = {name: threading.BoundedSemaphore(1) for name in (API, ROOM)}
+
+    def resume_at(self, name: str) -> float:
+        with self._lock:
+            return self._until.get(name, 0)
+
+    def acquire_source(self, name: str) -> bool:
+        return self._slots[name].acquire(blocking=False)
+
+    def release_source(self, name: str) -> None:
+        self._slots[name].release()
+
+    def rate_limit(self, now: float, seconds: float = 0) -> float:
+        """A late response to a parallel check must still honor Retry-After."""
+        with self._lock:
+            if seconds:
+                self._retry_at = max(self._retry_at, now + seconds)
+            return max(0.0, self._retry_at - now)
 
     def paused(self, source: str, now: float) -> bool:
         with self._lock:
@@ -157,10 +182,115 @@ class _Review:
             self.skipped = min(4, self.skipped + 1)
 
 
-def _rate_limit_seconds(response) -> int:
-    retry = response.headers.get("Retry-After", "")
-    valid = retry.isascii() and retry.isdecimal() and len(retry) < 8
-    return min(3600, max(60, int(retry))) if valid else 60
+class _ContinuousChecks:
+    """Per-worker background I/O. Only the polling thread can change the live state."""
+
+    def __init__(self, client: DouyinClient, wake: Callable[[], None], stopped: threading.Event):
+        self.pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="douyin-source")
+        self.wake = wake
+        self.stopped = stopped
+        self.room = DouyinClient(headers=client._session_headers, access=client.access)
+        self.schedule = SourceSchedule(client, self.pool, wake, stopped)
+        self.mobile = SessionDiscovery(self.schedule, DouyinClient(headers=client._session_headers, access=client.access))
+        self.mobile.client._adapter.schedule = self.schedule
+        self.mobile.client._adapter.enable_idle_cleanup()
+        if client.session_seed:
+            self.mobile.seed(*client.session_seed)
+            client.session_seed = None
+        self.pending = self.schedule.pending
+        self.render: Future | None = None
+        self.next_render = 0.0
+        self.last_render = float("-inf")
+        self.missing: dict[str, int] = {}
+        self.rejected: dict[str, float] = {}
+        self.hints: tuple[str, ...] = ()
+        self.save: tuple[str, str] | None = None
+        self.forget: tuple[str, str] | None = None
+
+    def close(self) -> None:
+        self.pool.shutdown(wait=True)
+        self.mobile.client.close()
+        self.room.close()
+
+    def discover(self, uid: str, now: float) -> None:
+        def paused():
+            access = self.schedule.access
+            at = self.schedule.clock()
+            return bool(access.rate_limit(at) or access.paused(API, at) or access.paused(ROOM, at))
+
+        if self.render is not None or self.stopped.is_set() or now < self.next_render or paused():
+            return
+        self.next_render = now + 1800
+        self.last_render = now
+        self.render = self.pool.submit(copy_context().run, discover_profile, uid, self.stopped, paused)
+
+        def ready(future):
+            if not future.cancelled() and not future.exception() and future.result() and not self.stopped.is_set():
+                self.wake()
+
+        self.render.add_done_callback(ready)
+
+    def candidate(self, now: float) -> str:
+        if self.render is not None and self.render.done():
+            completed, self.render = self.render, None
+            if not completed.cancelled() and not completed.exception():
+                hints = completed.result()
+                if hints is None:  # Interrupted before launch, no browser attempt to throttle.
+                    self.next_render = now + self.schedule.access.rate_limit(now)
+                else:
+                    self.hints = tuple(dict.fromkeys((*self.hints, *hints)))[:6]
+        self.rejected = {k: end for k, end in self.rejected.items() if now < end}
+        return next((k for k in self.hints if k not in self.rejected), "")
+
+    def completed_room(self) -> tuple[str, DetectionEvidence] | None:
+        """Consume only ownership evidence left over when a live profile won."""
+        future = self.pending.get("room_page")
+        if future is None or not future.done():
+            return None
+        del self.pending["room_page"]
+        if self.schedule.key and not future.cancelled() and not future.exception():
+            return self.schedule.key, future.result()[0]
+        return None
+
+
+class _PollingAdapter(HTTPAdapter):
+    """Recheck stop and shared cooldown on each send, including automatic redirects."""
+
+    schedule: SourceSchedule | None = None
+    _last_use: dict[str, float] | None = None
+
+    def enable_idle_cleanup(self) -> None:
+        """Only for the dedicated mobile adapter, serialized through ShareGate."""
+        self._last_use = {}
+
+    def check_active(self) -> None:
+        if self.schedule is not None:
+            if self.schedule.stopped.is_set():
+                raise ProfileAccessError("监控任务已停止", "cancelled")
+            remaining = self.schedule.access.rate_limit(self.schedule.clock())
+            if remaining:
+                raise ProfileAccessError("抖音请求频率受限，稍后重试", "rate_limited", remaining)
+
+    def send(self, request, **kwargs):
+        self.check_active()
+        if self._last_use is not None and self.schedule is not None:
+            # A category GET does not keep the share host's socket alive. The
+            # gate holds the preceding job through response-body consumption.
+            host = urlparse(request.url).netloc
+            previous = self._last_use.get(host)
+            if previous is not None and self.schedule.clock() - previous >= 90:
+                self.close()  # Drop both pools, retaining session cookies and headers.
+                self._last_use.clear()
+                self.check_active()
+            try:
+                response = super().send(request, **kwargs)
+            finally:
+                self._last_use[host] = self.schedule.clock()
+        else:
+            response = super().send(request, **kwargs)
+        if self.schedule is not None and response.status_code == 429:
+            self.schedule.access.rate_limit(self.schedule.clock(), _rate_limit_seconds(response))
+        return response
 
 
 def _page_is_trusted(html: str, final_url: str, sec_uid: str) -> bool:
@@ -257,9 +387,11 @@ class DouyinClient:
         room_cache: Optional[RoomCache] = None, access: Optional[DouyinAccess] = None,
     ):
         self._session_headers = dict(headers or DEFAULT_HEADERS)
+        self._continuous: _ContinuousChecks | None = None
         self.session = self._build_session()
 
         self._cached_room_id: str = ""
+        self.session_seed: tuple[str, str, str] | None = None
         self._resolved_web_room: tuple[str, str] = ("", "")
         self.on_room_revoked: Optional[Callable[[str], None]] = None
         self._candidate_web_room: tuple[str, str] = ("", "")
@@ -295,10 +427,12 @@ class DouyinClient:
 
         # Shrink the connection pool — we hit at most 2 hosts concurrently
         # (douyin.com + live.douyin.com).  Default is 10 per host.
-        adapter = HTTPAdapter(
+        adapter = self._adapter = _PollingAdapter(
             pool_connections=_POOL_CONNECTIONS,
             pool_maxsize=_POOL_MAXSIZE,
         )
+        if self._continuous is not None:  # Rebuilt profile session
+            adapter.schedule = self._continuous.schedule
         session.mount("https://", adapter)
         session.mount("http://", adapter)
         return session
@@ -326,8 +460,64 @@ class DouyinClient:
         self._ensure_cookies()
         return True
 
+    def enable_continuous(self, wake: Callable[[], None], stopped: threading.Event) -> None:
+        if self._continuous is None:
+            self._continuous = _ContinuousChecks(self, wake, stopped)
+            self._adapter.schedule = self._continuous.room._adapter.schedule = self._continuous.schedule
+
+    def flush_room(self) -> None:
+        """Do not put an atomic cache write ahead of a live notification."""
+        poll = self._continuous
+        if not poll:
+            return
+        options = {"executor": poll.pool} if poll.schedule.interval else {}
+        if poll.forget:
+            pending, poll.forget = poll.forget, None
+            self.room_cache.forget(*pending, **options)
+        if poll.save:
+            pending, poll.save = poll.save, None
+            if not poll.stopped.is_set():
+                self.room_cache.remember(*pending, **options)
+
+    def _record_room(self, sec_uid: str, key: str, room: DetectionEvidence,
+                     poll: _ContinuousChecks | None, now: float) -> None:
+        """Only the polling thread may trust or revoke a room, including late results."""
+        mismatch = room.reason == "room_identity_mismatch"
+        missing = room.reason in {"room_identity_missing", "room_not_unique_or_missing"}
+        if poll and missing:
+            poll.missing[key] = poll.missing.get(key, 0) + 1
+        if mismatch or (poll and missing and poll.missing[key] >= 2):
+            self._resolved_web_room = self._candidate_web_room = ("", "")
+            if self.on_room_revoked:
+                self.on_room_revoked(sec_uid)
+            room.result["discard_web_rid"] = True
+            if poll:
+                poll.rejected[key] = now + 1800
+                poll.forget = (sec_uid, key)
+                poll.missing.pop(key, None)
+                poll.hints = tuple(k for k in poll.hints if k != key)
+                # Loss of a known address warrants fresh metadata. Bound browser
+                # launches even if a profile keeps supplying broken addresses.
+                poll.next_render = min(poll.next_render, poll.last_render + 60)
+            else:
+                self.room_cache.forget(sec_uid, key)
+        elif room.decision is not LiveDecision.UNKNOWN:
+            self._candidate_web_room = ("", "")
+            self._resolved_web_room = (sec_uid, key)
+            room.result["verified_web_rid"] = key
+            if poll:
+                poll.missing.pop(key, None)
+                poll.save = (sec_uid, key)
+            else:
+                self.room_cache.remember(sec_uid, key)
+        elif poll and (missing or room.result.get("error_kind") == "parse"):
+            poll.rejected[key] = now + 300
+
     def close(self) -> None:
         """Release pooled connections owned by this client."""
+        if self._continuous is not None:
+            self._continuous.close()
+            self._continuous = None
         session = getattr(self, "session", None)
         if session is not None:
             try:
@@ -512,7 +702,8 @@ class DouyinClient:
             logger.warning(
                 "Cookie 初始化失败 (%s)，API 检测可能失效", type(e).__name__
             )
-            self._cookies_initialized = True  # Don't keep retrying
+            # Resume an interrupted bootstrap once the shared 429 expires.
+            self._cookies_initialized = not (self._continuous and self.access.rate_limit(self._monotonic()))
             return False
 
     def resolve_short_link(self, short_url: str) -> str:
@@ -638,6 +829,7 @@ class DouyinClient:
         """Fetch one public room page with bounded size, time and trusted redirects."""
         deadline = self._monotonic() + _ROOM_PAGE_BUDGET_SECONDS
         for hop in range(_MAX_REDIRECTS + 1):
+            self._adapter.check_active()  # Redirect validation itself performs DNS.
             url = self._validate_redirect_target(url)
             remaining = deadline - self._monotonic()
             if remaining <= 0:
@@ -684,7 +876,8 @@ class DouyinClient:
     def resolve_live_room_url(self, url: str) -> Dict[str, str]:
         """Resolve a public web room to its stable anchor identity within one budget."""
         parsed = urlparse(url)
-        if parsed.hostname != "live.douyin.com" or not re.fullmatch(r'/\d+/?', parsed.path):
+        if (parsed.hostname != "live.douyin.com" or parsed.params
+                or not re.fullmatch(r"/[^/]+/?", parsed.path) or not web_room_key(parsed.path.strip("/"))):
             raise ProfileLinkError("请填写完整的抖音直播间链接")
         expected_web_rid = parsed.path.strip("/")
         if self.access.paused("room_page", self._monotonic()):
@@ -696,7 +889,7 @@ class DouyinClient:
                 self.access.observe("room_page", self._monotonic(), restricted=True, verified=False)
             raise
         rooms = [info for info in self._room_infos_from_html(html)
-                 if room_number(info.get("web_rid")) == expected_web_rid]
+                 if web_room_key(info.get("web_rid")) == expected_web_rid]
         if len(rooms) != 1:
             raise ProfileAccessError("抖音直播间暂未提供唯一主播身份")
         sec_uid, error = room_identity(rooms[0])
@@ -706,6 +899,10 @@ class DouyinClient:
         self.access.observe("room_page", self._monotonic(), restricted=False, verified=True)
         self._candidate_web_room = ("", "")
         self._resolved_web_room = (sec_uid, expected_web_rid)
+        room = rooms[0].get("room")
+        if isinstance(room, dict) and room_state(room.get("status")) is True:
+            session = first_room_number(room.get("id_str"), room.get("id"), rooms[0].get("roomId"))
+            self.session_seed = (sec_uid, session, expected_web_rid)
         self.room_cache.remember(sec_uid, expected_web_rid)
         return {"sec_uid": sec_uid, "nickname": nickname, "web_rid": expected_web_rid,
                 "url": f"https://www.douyin.com/user/{sec_uid}"}
@@ -761,13 +958,18 @@ class DouyinClient:
 
     def check_live_by_api(self, sec_uid: str) -> Dict[str, Any]:
         """Retry one unreadable profile response after a successful session reset."""
-        result = self._profile_attempt(sec_uid)
-        if result.get("error") in ("profile_api_non_json_response", "profile_api_empty_response"):
-            logger.debug("[api] 首次请求 %s HTTP=%s bytes=%s", result["error"], *self._last_http)
-            if self._refresh_auth_session():
-                self._last_http = (None, None)
-                result = self._profile_attempt(sec_uid)
-                result["retries"] = 1
+        try:
+            result = self._profile_attempt(sec_uid)
+            if result.get("error") in ("profile_api_non_json_response", "profile_api_empty_response"):
+                self._adapter.check_active()
+                logger.debug("[api] 首次请求 %s HTTP=%s bytes=%s", result["error"], *self._last_http)
+                if self._refresh_auth_session():
+                    self._last_http = (None, None)
+                    result = self._profile_attempt(sec_uid)
+                    result["retries"] = 1
+        except ProfileAccessError as exc:
+            result = dict(self._empty_result("api"), error=exc.error_kind, error_kind=exc.error_kind,
+                          cooldown=exc.cooldown)
         return result
 
     def _profile_attempt(self, sec_uid: str) -> Dict[str, Any]:
@@ -806,6 +1008,9 @@ class DouyinClient:
                 return result
 
             self._dump_debug("api_response", data, is_json=True)
+            if api_access_restricted(data):
+                result.update(error="profile_api_challenge", error_kind="restricted")
+                return result
             if not api_success(data, require_code=True):
                 result["error"] = "profile_api_status_error"
                 return result
@@ -817,6 +1022,9 @@ class DouyinClient:
                 result["error"] = "profile_identity_unconfirmed"
                 return result
             read_user(result, user_data, sec_uid)
+            hints = profile_room_hints(user_data, sec_uid)
+            if hints:
+                result["room_hints"] = hints
             # A missing flag, room number or empty room never proves offline.
             if "live_status" not in user_data or not result["determined"]:
                 result["determined"] = result["is_live"] = False
@@ -902,7 +1110,7 @@ class DouyinClient:
         """Check only the requested web room's structured state and internal ID."""
         result = {"is_live": False, "room_id": "", "web_rid": web_rid,
                   "title": "", "nickname": "", "method": "room_page", "determined": False}
-        if not room_number(web_rid):
+        if not web_room_key(web_rid):
             return result
         try:
             html = self._get_live_room_page(f"https://live.douyin.com/{web_rid}")
@@ -933,6 +1141,8 @@ class DouyinClient:
             state = room_state(room.get("status"))
             result["determined"] = state is not None
             result["is_live"] = state is True
+            if state is None:
+                result["error"] = "room_status_unknown"
         except (requests.RequestException, ProfileAccessError) as exc:
             result["error"] = str(exc) if isinstance(exc, ProfileAccessError) else failure_reason(exc)
             result["error_kind"] = getattr(exc, "error_kind", "network")
@@ -946,13 +1156,12 @@ class DouyinClient:
             result["error_kind"] = "parse"
         return result
 
-    def check_live_by_webcast_info_by_user(self, sec_uid: str) -> Dict[str, Any]:
-        """Check the requested user's Webcast room, requiring an explicit room status."""
-        result = self._empty_result("webcast_info_by_user")
-
-        try:
-            url = "https://live.douyin.com/webcast/room/info_by_user/"
-            params = {
+    @staticmethod
+    def webcast_user_query(sec_uid: str) -> dict:
+        """Keep the standalone comparison and the seven-source diagnostic on one request format."""
+        return {
+            "url": "https://live.douyin.com/webcast/room/info_by_user/",
+            "params": {
                 "sec_user_id": sec_uid,
                 "version_code": "170400",
                 "device_platform": "web",
@@ -965,19 +1174,20 @@ class DouyinClient:
                 "browser_name": "Chrome",
                 "browser_version": "120.0.0.0",
                 "browser_online": "true",
-            }
+            },
+            "headers": {
+                "Referer": "https://live.douyin.com/",
+                "Accept": "application/json, text/plain, */*",
+            },
+        }
 
+    def check_live_by_webcast_info_by_user(self, sec_uid: str) -> Dict[str, Any]:
+        """Check the requested user's Webcast room, requiring an explicit room status."""
+        result = self._empty_result("webcast_info_by_user")
+        try:
             logger.debug("[Webcast info_by_user] 查询房间状态")
-
-            resp = self.session.get(
-                url,
-                params=params,
-                timeout=15,
-                headers={
-                    "Referer": "https://live.douyin.com/",
-                    "Accept": "application/json, text/plain, */*",
-                },
-            )
+            query = self.webcast_user_query(sec_uid)
+            resp = self.session.get(query["url"], params=query["params"], headers=query["headers"], timeout=15)
 
             self._observe_response(resp)
             if resp.status_code != 200:
@@ -1002,7 +1212,7 @@ class DouyinClient:
             result["room_id"] = room_number(
                 room.get("room_id") or room.get("id_str") or body.get("room_id") or body.get("id_str")
             )
-            web_rid = room_number(room.get("web_rid") or body.get("web_rid"))
+            web_rid = web_room_key(room.get("web_rid") or body.get("web_rid"))
             if web_rid:
                 result["web_rid"] = web_rid
             result["title"] = str(room.get("title") or "")
@@ -1158,6 +1368,9 @@ class DouyinClient:
         self._profile_final_url_cache.clear()
 
         # Resolve sec_uid from URL if needed
+        if target_url and not sec_uid and self._continuous and not diagnose:
+            # The adapter has already followed the short link during preparation.
+            sec_uid = profile_identity(target_url)
         if target_url and not sec_uid:
             final_url = self.resolve_short_link(target_url)
             sec_uid = self.extract_sec_uid(final_url)
@@ -1177,13 +1390,12 @@ class DouyinClient:
         methods: list[str] = []
         diagnostics: dict[str, dict] = {}
 
-        def run(name, strategy, *args, **kwargs):
-            self._last_http = (None, None)
+        def measure(client, name, strategy, *args, **kwargs):
+            client._last_http = (None, None)
             started = time.monotonic()
             result = strategy(*args, **kwargs)
-            methods.append(name)
             item = self._evidence(result)
-            http, size = self._last_http
+            http, size = client._last_http
             reason = item.reason
             if item.decision is LiveDecision.UNKNOWN and not reason:
                 reason = ("http_error" if http and http != 200 else
@@ -1195,10 +1407,16 @@ class DouyinClient:
                 "fields": result.get("status_fields", []), "reason": reason,
                 "retries": result.get("retries", 0),
             }
-            diagnostics[name] = details
             logger.debug("[%s] %s | HTTP=%s bytes=%s %dms 状态字段=%s 重试=%d 原因=%s",
                          name, item.decision.value, http, size, details["ms"],
                          ",".join(details["fields"]) or "-", details["retries"], reason or "-")
+            return item, details
+
+        def record(name, measured):
+            item, details = measured
+            diagnostics[name] = details
+            if details["decision"] != "skipped":
+                methods.append(name)
             return item
 
         def skip(name, reason):
@@ -1208,60 +1426,150 @@ class DouyinClient:
 
         # A room number is only a routing hint. Each page must prove the identity again.
         now = self._monotonic()
+        poll = self._continuous if not diagnose else None
         web_rid = next((rid for uid, rid in (self._candidate_web_room, self._resolved_web_room)
                         if uid == sec_uid and rid), "") or self.room_cache.lookup(sec_uid)
+        if poll and ROOM in poll.pending:
+            # Preserve the key of the outstanding proof across newer profile hints.
+            # A revoked or superseded request may still report a platform cooldown,
+            # but must never change the binding or contribute a live decision.
+            requested = poll.schedule.key
+            if poll.rejected.get(requested, 0) > now or (
+                web_rid and web_rid != requested and poll.rejected.get(web_rid, 0) <= now
+            ):
+                poll.pending.pop(ROOM)
+            else:
+                web_rid = requested
+        if poll and not poll.schedule.interval:
+            late = poll.completed_room()
+            if late:
+                self._record_room(sec_uid, late[0], late[1], poll, now)
+            cooldown = self.access.rate_limit(now)
+            if cooldown:
+                return self._finish_result(dict(self._empty_result("unknown"), indeterminate=True,
+                    error_kind="rate_limited", cooldown=cooldown, error="rate_limited"), [])
+        new_hint = False
+        if poll:
+            candidate = poll.candidate(now)
+            if not web_rid or web_rid in poll.rejected:
+                web_rid = candidate
+                new_hint = bool(candidate)
         if self._review.account != sec_uid:
             self._review = _Review(account=sec_uid)
         review = self._review
         reliable = []
 
-        def primary(name, strategy, *args, **kwargs):
+        def probe(client, name, strategy, *args, **kwargs):
             if self.access.paused(name, self._monotonic()):
-                skip(name, "restricted")
-                return self._evidence({"method": name, "error": "restricted", "error_kind": "restricted"})
-            if name == "api":
-                self._ensure_cookies()
-            item = run(name, strategy, *args, **kwargs)
+                return (self._evidence({"method": name, "error": "restricted", "error_kind": "restricted"}),
+                        {"decision": "skipped", "reason": "restricted"})
+            started = time.monotonic()
+            try:
+                if name == "api":
+                    client._ensure_cookies()
+                item, details = measure(client, name, strategy, *args, **kwargs)
+            except Exception as exc:
+                if not poll:
+                    raise
+                logger.warning("抖音 %s 检测失败 (%s)", name, type(exc).__name__)
+                item = self._evidence({"method": name, "error": "source_failed", "error_kind": "network"})
+                details = {"decision": "unknown", "reason": "source_failed"}
+            details["ms"] = round((time.monotonic() - started) * 1000)
             self.access.observe(name, self._monotonic(),
                                 restricted=item.result.get("error_kind") == "restricted",
                                 verified=item.decision is not LiveDecision.UNKNOWN)
-            return item
+            if poll and item.result.get("cooldown"):
+                self.access.rate_limit(self._monotonic(), item.result["cooldown"])
+            return item, details
 
-        def read_room():
-            room = primary("room_page", self.check_live_by_room_page, web_rid,
-                           expected_sec_uid=sec_uid)
-            if room.reason == "room_identity_mismatch":
-                self._resolved_web_room = self._candidate_web_room = ("", "")
-                # The independent profile fallback may block on a network
-                # timeout. Withdraw the link before waiting on it or on disk.
-                if self.on_room_revoked is not None:
-                    self.on_room_revoked(sec_uid)
-                self.room_cache.forget(sec_uid, web_rid)
-                room.result["discard_web_rid"] = True
-            elif room.decision is not LiveDecision.UNKNOWN:
-                self._candidate_web_room = ("", "")
-                self._resolved_web_room = (sec_uid, web_rid)
-                room.result["verified_web_rid"] = web_rid
-                self.room_cache.remember(sec_uid, web_rid)
+        def probe_profile():
+            return probe(self, "api", self.check_live_by_api, sec_uid)
+
+        def probe_room():
+            client = poll.room if poll else self
+            return probe(client, "room_page", client.check_live_by_room_page, web_rid,
+                         expected_sec_uid=sec_uid)
+
+        def accept_room(room):
+            self._record_room(sec_uid, web_rid, room, poll, now)
             reliable.append(room)
             return room
 
-        room = read_room() if web_rid else None
-        if room and room.result.get("cooldown"):
-            skip("api", "rate_limited")
-        elif room and not diagnose and not review.due(room.decision, now):
-            skip("api", "room_live" if room.decision is LiveDecision.LIVE else "stable_offline")
+        room = profile = None
+        if poll:
+            schedule = poll.schedule
+            observations = schedule.poll(web_rid, probe_room, probe_profile, new_hint=new_hint)
+            for name, result in observations:
+                item = record(name, result)
+                if name == ROOM:
+                    room = item
+                    self._record_room(sec_uid, web_rid, room, poll, now)
+                else:
+                    profile = item
+                if schedule.current(name, item):
+                    reliable.append(item)
+            for name in (ROOM, API):
+                if name not in diagnostics:
+                    skip(name, "in_flight" if name in poll.pending else "not_due")
+            if profile:
+                hints = profile.result.get("room_hints", ())
+                candidate = web_room_key(profile.result.get("web_rid"))
+                if candidate:
+                    hints = (candidate, *hints)
+                if hints:
+                    poll.hints = tuple(dict.fromkeys((*hints, *poll.hints)))[:6]
+            verified = self._resolved_web_room[1] if self._resolved_web_room[0] == sec_uid else ""
+            hint = poll.mobile.update(sec_uid, reliable, verified, poll.rejected)
+            if hint:
+                poll.hints = tuple(dict.fromkeys((hint, *poll.hints)))[:6]
+            # A slow profile must not delay a first room lookup indefinitely.
+            slow_profile = now >= schedule.render_at
+            if slow_profile:
+                schedule.render_at = NEVER
+            if not web_rid or web_rid in poll.rejected:
+                if not web_rid:
+                    skip(ROOM, "no_web_rid")
+                if poll.candidate(now):
+                    if not poll.stopped.is_set():
+                        poll.wake()
+                elif not schedule.collect_only and (profile or slow_profile or room) and (
+                    not profile or profile.result.get("error_kind") not in {"restricted", "rate_limited", "network"}
+                ) and not any(self.access.paused(name, now) for name in (ROOM, API)) and not self.access.rate_limit(now):
+                    poll.discover(sec_uid, now)
         else:
-            profile = primary("api", self.check_live_by_api, sec_uid)
-            reliable.append(profile)
-            candidate = room_number(profile.result.get("web_rid"))
+            if web_rid:
+                room = accept_room(record(ROOM, probe_room()))
+            if room and room.result.get("cooldown"):
+                skip(API, "rate_limited")
+            elif room and not diagnose and not review.due(room.decision, now):
+                skip(API, "room_live" if room.decision is LiveDecision.LIVE else "stable_offline")
+            else:
+                profile = record(API, probe_profile())
+                reliable.append(profile)
+
+        if poll:
+            if schedule.interval and not any(item.decision is not LiveDecision.UNKNOWN for item in reliable):
+                # A completion from one lane must not reset the live state or
+                # count as a failed check while the other lane is healthy.
+                other_ok = any(src.healthy for src in schedule.sources.values())
+                if not reliable or ((other_ok or poll.pending) and not any(x.result.get("cooldown") for x in reliable)):
+                    pending = dict(self._empty_result("pending"), poll_pending=True, indeterminate=True)
+                    if self._resolved_web_room == (sec_uid, web_rid) and web_rid not in poll.rejected:
+                        pending["verified_web_rid"] = web_rid
+                    else:
+                        pending["pending_room"] = True
+                    if room and room.result.get("discard_web_rid"):
+                        pending["discard_web_rid"] = True
+                    return self._finish_result(pending, methods)
+        elif profile:
+            candidate = web_room_key(profile.result.get("web_rid"))
             if candidate and candidate != web_rid:
                 # A live profile can notify immediately. Verify its hint next poll
                 # before writing it to disk. Never retry a rejected room this round.
                 self._candidate_web_room = (sec_uid, candidate)
                 if not room and (diagnose or profile.decision is not LiveDecision.LIVE):
                     web_rid = candidate
-                    read_room()
+                    accept_room(record("room_page", probe_room()))
                 elif not room:
                     skip("room_page", "profile_live")
             elif not room:
@@ -1270,6 +1578,8 @@ class DouyinClient:
         live = next((x for x in reliable if x.decision is LiveDecision.LIVE), None)
         offline = next((x for x in reliable if x.decision is LiveDecision.OFFLINE), None)
         winner = live or offline
+        if poll and poll.schedule.interval:
+            poll.schedule.commit(live, offline)
         limited = next((x for x in reliable if x.result.get("cooldown")), None)
         conflict = bool(live and offline)
         if diagnose:
@@ -1283,7 +1593,7 @@ class DouyinClient:
                 if limited:
                     skip(name, "rate_limited")
                 else:
-                    extra = run(name, strategy, sec_uid)
+                    extra = record(name, measure(self, name, strategy, sec_uid))
                     if diagnostics[name]["http"] == 429:
                         limited = extra
         else:
@@ -1293,6 +1603,7 @@ class DouyinClient:
         if winner:
             # Do not import a previous session ID or title from a conflicting source.
             best = dict(winner.result)
+            best.pop("room_hints", None)
             if not best.get("nickname"):
                 best["nickname"] = next((x.result["nickname"] for x in reliable
                                          if x.result.get("nickname")), "")
@@ -1314,7 +1625,9 @@ class DouyinClient:
             logger.warning("抖音两路检测结果冲突，采用已核实的开播状态，下一轮复核")
         best["conflict"] = conflict
         # Profile and disk values are routing hints. Only a bound page proves a URL.
-        if self._resolved_web_room[0] == sec_uid:
+        if poll and (not web_rid or web_rid in poll.rejected or self._resolved_web_room != (sec_uid, web_rid)):
+            best["pending_room"] = True
+        elif self._resolved_web_room[0] == sec_uid:
             best["verified_web_rid"] = self._resolved_web_room[1]
         if any(item.result.get("discard_web_rid") for item in reliable):
             best.pop("verified_web_rid", None)

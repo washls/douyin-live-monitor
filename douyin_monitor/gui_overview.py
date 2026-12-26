@@ -127,6 +127,12 @@ class Overview:
             fact = ttk.Label(meta, background=COLORS["canvas"], justify=tk.LEFT)
             fact.grid(row=i, column=1, sticky="ew", pady=px(4))
             self.facts.append(fact)
+        self.health_title = ttk.Label(meta, style="Subtitle.TLabel", text="检测来源")
+        self.health_title.grid(row=3, column=0, sticky="nw", padx=(0, px(16)), pady=px(4))
+        self.health = ttk.Label(meta, background=COLORS["canvas"], justify=tk.LEFT)
+        self.health.grid(row=3, column=1, sticky="ew", pady=px(4))
+        self.health_title.grid_remove()
+        self.health.grid_remove()
         ttk.Label(body, text="最近动态", style="Section.TLabel").grid(
             row=3, column=0, sticky="w", pady=(space, px(10))
         )
@@ -150,7 +156,7 @@ class Overview:
             if event.width <= 1:
                 return
             self.summary.configure(wraplength=max(px(72), event.width - self.stop.winfo_reqwidth() - px(20)))
-            for label in self.facts:
+            for label in (*self.facts, self.health):
                 label.configure(wraplength=max(px(56), event.width - px(130)))
             for _, message in self.activity:
                 message.configure(wraplength=max(px(56), event.width - px(108)))
@@ -229,10 +235,17 @@ class Overview:
             )
             self.empty.grid()
 
-    def show_selection(self, key, title, notification, lines):
+    def show_selection(self, key, title, notification, lines, health=()):
         if self.current != key:
             self.canvas.yview_moveto(0)
         self.current = key
+        if key in self.rows and health and self.rows[key][0] not in {"stopped", "suspended"}:
+            self.health.configure(text="\n".join(health))
+            self.health_title.grid()
+            self.health.grid()
+        else:
+            self.health_title.grid_remove()
+            self.health.grid_remove()
         self.log.configure(state=tk.NORMAL if key in self.rows else tk.DISABLED)
         if key not in self.rows:
             self.summary.configure(text="请选择主播")

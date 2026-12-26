@@ -16,7 +16,7 @@ from requests.adapters import HTTPAdapter
 
 from .douyin_client import DouyinAccess, DouyinClient
 from .room_cache import RoomCache
-from .douyin_evidence import DOUYIN_HOSTS, profile_identity, room_number
+from .douyin_evidence import DOUYIN_HOSTS, profile_identity, web_room_key
 from .monitor_errors import ProfileLinkError, failure_reason
 
 
@@ -112,9 +112,9 @@ def validate_platform_url(url: str, platform: Optional[str] = None) -> str:
         if hostname == "v.douyin.com":
             valid = re.fullmatch(rf"/{_IDENTIFIER}/?", path)
         elif hostname == "live.douyin.com":
-            valid = re.fullmatch(r"/\d+/?", path)
+            valid = not parsed.params and bool(re.fullmatch(r"/[^/]+/?", path) and web_room_key(path.strip("/")))
         elif hostname == "webcast.amemv.com":
-            valid = re.fullmatch(r"/douyin/webcast/reflow/\d+/?|/reflow/\d+/?", path)
+            valid = re.fullmatch(r"/(?:(?:douyin/)?webcast/)?reflow/[0-9]{1,32}/?", path)
         else:
             valid = bool(profile_identity(parsed.geturl()))
     elif detected == "bilibili":
@@ -201,16 +201,24 @@ class DouyinAdapter:
 
     def resolve(self, url: str) -> dict[str, Any]:
         clean = validate_platform_url(url, self.platform)
-        final_url = clean if urlparse(clean).hostname == "live.douyin.com" else self.client.resolve_short_link(clean)
+        host = urlparse(clean).hostname
+        direct = host == "live.douyin.com" or (host == "webcast.amemv.com" and profile_identity(clean))
+        final_url = clean if direct else self.client.resolve_short_link(clean)
         if urlparse(final_url).hostname == "live.douyin.com":
             info = self.client.resolve_live_room_url(final_url)
             sec_uid = info["sec_uid"]
-            self._web_room = (sec_uid, room_number(info.get("web_rid")))
+            self._web_room = (sec_uid, web_room_key(info.get("web_rid")))
             return {"platform": self.platform, "target_id": sec_uid,
                     "nickname": info.get("nickname", ""), "url": info["url"]}
         sec_uid = self.client.extract_sec_uid(final_url)
         if not sec_uid:
             raise ProfileLinkError("无法从抖音链接解析主播账号，请使用主播主页或分享链接")
+        parsed = urlparse(final_url)
+        if parsed.hostname == "webcast.amemv.com" and profile_identity(final_url) == sec_uid:
+            match = re.fullmatch(r"/(?:(?:douyin/)?webcast/)?reflow/([0-9]{1,32})/?", parsed.path)
+            if match:
+                self.client.session_seed = (sec_uid, match[1], "")
+                final_url = f"https://www.douyin.com/user/{sec_uid}"
         if self._web_room[0] != sec_uid:
             self._web_room = (sec_uid, "")
         return {"platform": self.platform, "target_id": sec_uid,
@@ -226,8 +234,8 @@ class DouyinAdapter:
         room_id = str(raw.get("room_id") or "")
         sec_uid = self._profile_sec_uid(target_url)
         web_rid = ""
-        if sec_uid and not raw.get("discard_web_rid"):
-            web_rid = room_number(raw.get("verified_web_rid"))
+        if sec_uid and not raw.get("discard_web_rid") and not raw.get("pending_room"):
+            web_rid = web_room_key(raw.get("verified_web_rid"))
             if not web_rid and sec_uid == self._web_room[0]:
                 web_rid = self._web_room[1]
         self._web_room = (sec_uid, web_rid)

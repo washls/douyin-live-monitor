@@ -70,6 +70,7 @@ class StreamerSnapshot:
     live_url: str = ""
     session_id: str = ""
     error_kind: str = ""
+    source_health: tuple[str, ...] = ()
 
     def as_dict(self) -> dict[str, Any]:
         data = asdict(self)

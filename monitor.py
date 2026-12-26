@@ -19,7 +19,7 @@ from typing import Dict, Any
 
 from douyin_monitor.douyin_client import DouyinClient as DouyinClient
 from douyin_monitor.runtime import safe_print as _safe_print
-from douyin_monitor.platform_clients import create_platform_client, platform_name
+from douyin_monitor.platform_clients import create_platform_client, infer_platform, platform_name
 from douyin_monitor.monitor_service import (
     LiveStatusUnknownError as LiveStatusUnknownError,
     MonitorCheckCancelled as MonitorCheckCancelled,
@@ -40,11 +40,14 @@ from douyin_monitor.push_config import (
 )
 from douyin_monitor.serverchan import input_config, needs_legacy_uid, parse_target
 from douyin_monitor.streamer_config import (
+    DOUYIN_SHARE_MODES,
     add_streamer,
     enabled_streamers,
     remove_streamer,
     save_config_atomic,
     set_streamer_enabled,
+    validate_douyin_live_category,
+    validate_douyin_share_mode,
     validate_streamer_url,
 )
 from douyin_monitor import config_loader, runtime
@@ -293,7 +296,9 @@ def _handle_streamer_command(
         return True
 
     if args.add_streamer:
-        entry = add_streamer(config, args.add_streamer, label=args.label or "")
+        entry = add_streamer(config, args.add_streamer, label=args.label or "",
+                             douyin_live_category=args.douyin_live_category,
+                             douyin_share_mode=args.douyin_share_mode)
         save_config_atomic(config_path, config)
         _safe_print(f"已添加主播: {entry['id']}  {entry['url']}")
         return True
@@ -477,6 +482,14 @@ def main():
         help="配合 --add-streamer 保存显示名称",
     )
     parser.add_argument(
+        "--douyin-live-category", metavar="URL",
+        help="配合 --add-streamer 保存抖音直播分类直链，填写分类不会自动启用分享页检测",
+    )
+    parser.add_argument(
+        "--douyin-share-mode", choices=DOUYIN_SHARE_MODES,
+        help="配合 --add-streamer 设置该抖音主播的分享页检测模式，off 关闭（默认），observe 仅观察，recover 辅助恢复",
+    )
+    parser.add_argument(
         "--yes",
         action="store_true",
         help="确认非交互式删除操作",
@@ -505,12 +518,24 @@ def main():
         runtime.flush_console(sys.stderr)
     setup_logging()
     for name in ("config", "test_channel", "add_streamer", "remove_streamer",
-                 "enable_streamer", "disable_streamer", "diagnose_douyin"):
+                 "enable_streamer", "disable_streamer", "diagnose_douyin", "douyin_live_category"):
         value = getattr(args, name)
         if value is not None and not value.strip():
             parser.error(f"--{name.replace('_', '-')} 的值不能为空")
     if args.label and not args.add_streamer:
         parser.error("--label 只能与 --add-streamer 一起使用")
+    for option, value, validate in (
+        ("--douyin-live-category", args.douyin_live_category, validate_douyin_live_category),
+        ("--douyin-share-mode", args.douyin_share_mode, validate_douyin_share_mode),
+    ):
+        if value is None:
+            continue
+        if not args.add_streamer:
+            parser.error(f"{option} 只能与 --add-streamer 一起使用")
+        try:
+            validate(value, infer_platform(args.add_streamer))
+        except ValueError as exc:
+            parser.error(str(exc))
     if args.yes and not args.remove_streamer:
         parser.error("--yes 只能与 --remove-streamer 一起使用")
 

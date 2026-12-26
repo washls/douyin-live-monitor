@@ -23,6 +23,7 @@ from .platform_clients import MIN_CHECK_INTERVALS, platform_name, public_watch_u
 from .notifier import MultiChannelNotifier, messages
 from .push_types import DeliveryReport, PushMessage
 from .runtime import ConsoleCommands, safe_print
+from .douyin_schedule import next_tick
 
 
 logger = logging.getLogger(__name__)
@@ -96,6 +97,8 @@ class MonitorService:
         self._runtime: Dict[str, Dict[str, Any]] = {}
         self._futures: Dict[Future, str] = {}
         self._next_due: Dict[str, float] = {}
+        self._poll_anchors: Dict[str, float] = {}
+        self._room_ready: set[str] = set()
         self._executor: Optional[ThreadPoolExecutor] = None
         self._stopped_emitted = False
         self._closed = False
@@ -140,6 +143,7 @@ class MonitorService:
                 "stopped_by_user": False,
                 "next_retry": "",
                 "notification_status": "",
+                "source_health": (),
             }
 
     def _emit(self, event_type: str, streamer_id: str = "", **data: Any) -> None:
@@ -258,7 +262,9 @@ class MonitorService:
             if self._stop_event.is_set() or runtime["stopped_by_user"]:
                 return
             runtime["live_url"] = url
-        self._emit("status", streamer_id, result={"discard_web_rid": True, "live_url": url})
+        self._emit("status", streamer_id, result={
+            "discard_web_rid": not url.startswith("https://live.douyin.com/"), "live_url": url,
+        })
 
     def prepare_all(self) -> List[str]:
         """Create and resolve workers, then drop duplicate resolved users."""
@@ -954,13 +960,28 @@ class MonitorService:
             logger.info("多主播监听器已停止")
         return not failed_all
 
+    def _room_discovered(self, streamer_id: str) -> None:
+        """Wake the scheduler; verification still uses the regular per-platform slot."""
+        with self._lock:
+            if self._stop_event.is_set() or self._runtime[streamer_id]["stopped_by_user"]:
+                return
+            self._room_ready.add(streamer_id)
+        self._wake_event.set()
+
     def _submit_due_checks(self) -> None:
         if not self.running or self._executor is None:
             return
         in_flight = set(self._futures.values())
         busy_platforms = {self._platform(streamer_id) for streamer_id in in_flight}
         now = time.monotonic()
-        for entry in sorted(self.streamers, key=lambda entry: self._next_due.get(str(entry["id"]), now)):
+        with self._lock:
+            ready = self._room_ready.copy()
+
+        def priority(entry):
+            key = str(entry["id"])
+            return key not in ready, self._next_due.get(key, now)
+
+        for entry in sorted(self.streamers, key=priority):
             if len(self._futures) >= self.max_concurrent_checks:
                 break
             streamer_id = str(entry["id"])
@@ -969,21 +990,42 @@ class MonitorService:
             if runtime["suspended"] or streamer_id in in_flight:
                 continue
             platform = self._platform(streamer_id)
-            if platform in busy_platforms or now < self._platform_cooldown.get(platform, 0):
+            if platform in busy_platforms:
                 continue
-            if now < self._next_due.get(streamer_id, now):
-                continue
+            collect = None
+            if now < self._platform_cooldown.get(platform, 0):
+                # A 429 blocks new requests, not the other source's in-flight response.
+                if (platform != "douyin" or streamer_id not in ready
+                        or not callable(getattr(type(worker), "ready_source_check", None))):
+                    continue
+                collect = worker.ready_source_check()
+                if collect is None:
+                    continue
+            early = now < self._next_due.get(streamer_id, now)
+            with self._lock:
+                if early and streamer_id not in self._room_ready:
+                    continue
+                self._room_ready.discard(streamer_id)
+            if collect is not None:
+                job, args = collect, ()
+            elif worker is None:
+                job, args = self._prepare_worker, (entry,)
+            elif callable(getattr(type(worker), "check_continuous", None)):
+                job, args = worker.check_continuous, (lambda key=streamer_id: self._room_discovered(key),
+                                                      self._check_delay(streamer_id))
+            else:
+                job, args = worker.check_once, ()
             future = self._executor.submit(
-                run_with_streamer_context,
-                streamer_id,
-                worker.check_once if worker is not None else self._prepare_worker,
-                *(() if worker is not None else (entry,)),
+                run_with_streamer_context, streamer_id, job, *args,
             )
             if worker is None:
                 self._preparation_futures.add(future)
             self._futures[future] = streamer_id
             busy_platforms.add(platform)
-            self._next_due[streamer_id] = float("inf")
+            if not early:
+                if worker is not None and platform == "douyin":
+                    self._poll_anchors[streamer_id] = self._next_due.get(streamer_id, now)
+                self._next_due[streamer_id] = float("inf")
             future.add_done_callback(lambda _future: self._wake_event.set())
 
     def _collect_finished(self) -> None:
@@ -999,12 +1041,36 @@ class MonitorService:
             if self._stop_event.is_set() or self._runtime[streamer_id]["stopped_by_user"]:
                 continue
             delay = self._check_delay(streamer_id)
+            anchor = self._poll_anchors.pop(streamer_id, None)
+            timing = getattr(self._workers.get(streamer_id), "poll_timing", None)
+            scheduled = isinstance(timing, tuple) and len(timing) == 2
+            if scheduled:
+                self._next_due[streamer_id], health = timing
+                with self._lock:
+                    changed = self._runtime[streamer_id]["source_health"] != health
+                    self._runtime[streamer_id]["source_health"] = health
             try:
                 result = future.result()
+                if scheduled and result.get("poll_pending"):
+                    if changed:
+                        self._emit("status", streamer_id, result={"poll_pending": True})
+                    continue
                 delay = self._record_success(streamer_id, result) or delay
             except Exception as exc:
                 delay = self._record_error(streamer_id, exc)
-            self._next_due[streamer_id] = time.monotonic() + delay
+                if scheduled and isinstance(exc, LiveStatusUnknownError):
+                    continue
+                self._next_due[streamer_id] = time.monotonic() + delay
+                continue
+            if scheduled:
+                continue
+            if anchor is not None:
+                self._next_due[streamer_id] = next_tick(anchor, time.monotonic(), delay)
+                continue
+            # A supplemental check must not postpone the regular poll. The
+            # platform cooldown still takes precedence at submission time.
+            previous_due = self._next_due.get(streamer_id, float("inf"))
+            self._next_due[streamer_id] = min(previous_due, time.monotonic() + delay)
         self._check_daily_intimacy_reminder()
 
     def _record_success(self, streamer_id: str, result: Mapping[str, Any]) -> Optional[float]:
@@ -1139,6 +1205,11 @@ class MonitorService:
                 count = runtime["consecutive_errors"]
             kind = error_kind or ("network" if transient_network_error(exc) else "")
             delay = retry_delay(self._platform(streamer_id), kind, unknown_count, interval)
+            if runtime.get("source_health") and isinstance(exc, LiveStatusUnknownError):
+                # Independent sources already own their backoff deadlines.
+                due = self._next_due.get(streamer_id, float("inf"))
+                if due < float("inf"):
+                    delay = max(0, due - time.monotonic())
             delay = max(delay, self._platform_cooldown.get(self._platform(streamer_id), 0) - time.monotonic())
             with streamer_log_context(streamer_id):
                 logger.warning("主播 %s 状态暂时无法确认: %s", streamer_id, message)
